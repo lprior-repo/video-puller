@@ -82,7 +82,9 @@ class WindowsPackageRuntimeTest(unittest.TestCase):
                 "-Port", self.port, "-MinFreeGB", 1)
         config_path = self.state / "windows-config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        self.assertEqual(config["media_directory"], str(self.media))
+        # The Windows temp root can use an 8.3 alias while the installer records
+        # its long path; compare the actual directory without losing Unicode.
+        self.assertTrue(os.path.samefile(config["media_directory"], self.media))
         self.assertFalse(config["subscription_backfill"])
         self.assertFalse(config["jellyfin"]["delete_watched"])
         channels = self.state / "ytdl-sub/channels.txt"
