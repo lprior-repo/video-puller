@@ -15,18 +15,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Read toolchain pins
-        id: toolchain
-        shell: pwsh
-        run: |
-          $pins = Get-Content mise.toml -Raw
-          "erlang=$([regex]::Match($pins, '(?m)^erlang = "([^"]+)"').Groups[1].Value)" >> $env:GITHUB_OUTPUT
-          "gleam=$([regex]::Match($pins, '(?m)^gleam = "([^"]+)"').Groups[1].Value)" >> $env:GITHUB_OUTPUT
       - uses: erlef/setup-beam@v1
         with:
-          otp-version: ${{ steps.toolchain.outputs.erlang }}
-          gleam-version: ${{ steps.toolchain.outputs.gleam }}
-          rebar3-version: "3"
+          version-file: mise.toml
+          version-type: strict
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
