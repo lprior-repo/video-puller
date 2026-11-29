@@ -20,7 +20,7 @@ $gleamVersion = [regex]::Match($toolchain, '(?m)^gleam = "([^"]+)"').Groups[1].V
 $otpVersion = [regex]::Match($toolchain, '(?m)^erlang = "([^"]+)"').Groups[1].Value
 if ($lock.artifacts.erlang.version -ne $otpVersion) { throw 'Update dependencies.lock.json together with the OTP pin in mise.toml.' }
 if ((& gleam --version).Trim() -ne "gleam $gleamVersion") { throw "Build with Gleam $gleamVersion from mise.toml." }
-$otpRoot = (& erl -noshell -eval 'io:format("~ts", [code:root_dir()]), halt().' | Out-String).Trim()
+$otpRoot = (& erl -noshell -eval 'io:put_chars(code:root_dir()), halt().' | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $otpRoot 'usr\include\erl_nif.h'))) {
     throw 'Cannot locate the Erlang development headers.'
 }
@@ -89,10 +89,10 @@ try {
             'SQLITE_ENABLE_FTS4', 'SQLITE_ENABLE_FTS5', 'SQLITE_ENABLE_MATH_FUNCTIONS',
             'SQLITE_ENABLE_JSON1', 'SQLITE_ENABLE_RTREE', 'SQLITE_ENABLE_GEOPOLY')
         $clArgs = @('/nologo', '/LD', '/MT', '/O2', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
-            '/I' + (Join-Path $otpRoot 'usr\include'), '/I' + (Join-Path $esqlite 'c_src\sqlite3'))
+            ('/I' + (Join-Path $otpRoot 'usr\include')), ('/I' + (Join-Path $esqlite 'c_src\sqlite3')))
         $clArgs += @($defines | ForEach-Object { '/D' + $_ })
         $clArgs += @((Join-Path $esqlite 'c_src\esqlite3_nif.c'), (Join-Path $esqlite 'c_src\sqlite3\sqlite3.c'),
-            '/link', '/OUT:' + $nifPath)
+            '/link', ('/OUT:' + $nifPath))
         Push-Location $work
         try { Invoke-VpChecked 'cl.exe' $clArgs } finally { Pop-Location }
         [IO.File]::WriteAllText($esqliteConfig, '[{minimum_otp_vsn, "22.0"}, {erl_opts, [debug_info]}].', [Text.UTF8Encoding]::new($false))
@@ -109,11 +109,11 @@ try {
     $toolsPath = Join-Path $packagePath 'tools'
     [IO.Directory]::CreateDirectory($toolsPath) | Out-Null
     Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:exe', '/platform:anycpu',
-        '/out:' + (Join-Path $toolsPath 'vp-process.exe'), (Join-Path $repo 'priv\windows\ProcessHost.cs'))
+        ('/out:' + (Join-Path $toolsPath 'vp-process.exe')), (Join-Path $repo 'priv\windows\ProcessHost.cs'))
     $platformDir = Join-Path $packagePath 'shipment\video_puller\priv\windows'
     [IO.Directory]::CreateDirectory($platformDir) | Out-Null
     Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:exe', '/platform:anycpu',
-        '/out:' + (Join-Path $platformDir 'vp-platform.exe'), (Join-Path $repo 'priv\windows\Platform.cs'))
+        ('/out:' + (Join-Path $platformDir 'vp-platform.exe')), (Join-Path $repo 'priv\windows\Platform.cs'))
     $runtimeExtract = Join-Path $work 'otp'
     [IO.Compression.ZipFile]::ExtractToDirectory((Get-PinnedArtifact $lock.artifacts.erlang), $runtimeExtract)
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeExtract 'bin\erl.exe')) -or
