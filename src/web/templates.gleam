@@ -5,6 +5,7 @@
 import domain/core_types.{
   type VideoStatus, Completed, Downloading, Failed, Pending, job_id_to_string,
 }
+import domain/media_server
 import domain/subscription_types.{
   type SeenVideo, type SubscriptionConfig, type SubscriptionStatus,
 }
@@ -15,7 +16,9 @@ import engine/ytdlp
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
+import infra/jellyfin
 import lustre/attribute.{attribute, class, href, name, placeholder, type_}
 import lustre/element.{type Element, text}
 import lustre/element/html.{
@@ -33,17 +36,28 @@ pub fn layout(page_title: String, content: Element(a)) -> String {
         name("viewport"),
         attribute("content", "width=device-width, initial-scale=1.0"),
       ]),
-      title([], "GleanDown - " <> page_title),
+      title([], app_name() <> " - " <> page_title),
       link([
         attribute("rel", "stylesheet"),
         href("/static/styles.css"),
       ]),
       style([], inline_styles()),
     ]),
-    body([class("min-h-screen bg-gray-900 text-gray-100 flex-layout")], [
-      sidebar(page_title),
-      main([class("main-content flex-grow px-4 py-8")], [content]),
-    ]),
+    body(
+      [
+        class(
+          "min-h-screen bg-gray-900 text-gray-100 flex-layout"
+          <> case media_server.from_env() {
+            Ok(media_server.Jellyfin) -> " app-jellyfin"
+            _ -> ""
+          },
+        ),
+      ],
+      [
+        sidebar(page_title),
+        main([class("main-content flex-grow px-4 py-8")], [content]),
+      ],
+    ),
   ])
   |> element.to_document_string
 }
@@ -150,6 +164,52 @@ fn inline_styles() -> String {
     background-color: rgba(255, 0, 160, 0.15);
     border-left: 3px solid #FF00A0;
   }
+
+  .app-jellyfin .nav-sidebar { background-color: #111725; border-right-color: #30384b; }
+  .app-jellyfin .nav-logo { color: #eef1fa; }
+  .app-jellyfin .nav-item:hover { background-color: #242c3e; }
+  .app-jellyfin .nav-item.active { color: #c7b5f4; background-color: #302a46; border-left-color: #b49aef; }
+  .app-jellyfin { --color-accent-pink: #b49aef; }
+  .app-jellyfin .main-content { min-width: 0; }
+  .app-jellyfin button { background: #b49aef; color: #171126; padding: 11px 16px; border: 1px solid transparent; border-radius: 7px; font-size: .85rem; font-weight: 650; text-transform: none; box-shadow: none; letter-spacing: normal; transform: none; }
+  .app-jellyfin button:hover { background: #c4b0f7; box-shadow: none; transform: none; }
+  .app-jellyfin button:disabled { opacity: .55; cursor: default; }
+  .app-jellyfin input:focus, .app-jellyfin select:focus, .app-jellyfin textarea:focus { border-color: #ac94f5; box-shadow: none; }
+  .app-jellyfin :is(input, select, textarea, button, a, summary):focus-visible { outline: 3px solid #ac94f5; outline-offset: 3px; }
+  .app-jellyfin .settings-section { background: #171d2b; border: 1px solid #30384b; border-radius: 11px; }
+  .app-jellyfin .settings-section h3 { color: #c7b5f4; }
+  .app-jellyfin .setting-input, .app-jellyfin .setting-select { min-width: 0; max-width: 100%; border: 1px solid #45506a; border-radius: 7px; background-color: #0e1420; }
+  .app-jellyfin select.setting-input { appearance: auto; background-image: none; padding-right: 12px; }
+  .app-jellyfin .setting-row > div { min-width: 0; }
+  .app-jellyfin .toggle-checkbox { display: inline-block; position: static; width: 20px; height: 20px; opacity: 1; accent-color: #b49aef; }
+  .app-jellyfin .toggle-switch input:focus-visible + .toggle-slider { outline: 3px solid #ac94f5; outline-offset: 4px; }
+  .app-jellyfin input:checked + .toggle-slider { background: #b49aef; box-shadow: none; }
+  .app-jellyfin .download-dir-banner { background: #171d2b; border-color: #30384b; border-radius: 9px; flex-wrap: wrap; }
+  .app-jellyfin .download-dir-banner > div { min-width: 0; flex-wrap: wrap; }
+  .app-jellyfin .download-dir-banner .path, .app-jellyfin .job-card p { overflow-wrap: anywhere; }
+  .app-jellyfin .job-card { background: #171d2b; border: 1px solid #30384b; box-shadow: none; }
+  .app-jellyfin .job-heading { gap: 16px; flex-wrap: wrap; }
+  .app-jellyfin .job-heading > div { min-width: 0; }
+  .app-jellyfin .status-downloading { background: #302a46; color: #d3c2ff; box-shadow: none; animation: none; }
+  .app-jellyfin .progress-fill, .app-jellyfin .thick-progress-fill { background: #b49aef; box-shadow: none; }
+  .app-jellyfin .history-tabs { flex-wrap: wrap; }
+  .app-jellyfin .history-tabs [aria-current=page] { background: #302a46; color: #d3c2ff; }
+  .app-jellyfin .form-feedback, .app-jellyfin .form-notice { padding: 14px 18px; margin: 0 0 22px; border: 1px solid #3b665b; border-radius: 9px; background: #192c2b; color: #b9e4d5; }
+  .app-jellyfin .form-feedback.is-error { border-color: #87575f; background: #35222b; color: #f0bec8; }
+  .app-jellyfin .download-workspace { max-width: 1000px; margin: 0 auto; }
+  .app-jellyfin .download-workspace h1 { font-size: clamp(1.8rem, 3vw, 2.4rem); line-height: 1.2; margin-bottom: 14px; letter-spacing: -.025em; }
+  .app-jellyfin .download-scope { color: #aeb8cb; line-height: 1.7; margin-bottom: 24px; max-width: 780px; }
+  .app-jellyfin .manual-download-panel { padding: 24px; margin: 22px 0; border: 1px solid #30384b; background: #171d2b; border-radius: 12px; }
+  .app-jellyfin .manual-download-panel label { display: block; margin-bottom: 8px; font-weight: 600; font-size: .86rem; }
+  .app-jellyfin .manual-download-panel :is(input[type=url], textarea) { width: 100%; min-width: 0; padding: 12px 14px; border: 1px solid #45506a; border-radius: 7px; background: #0e1420; color: #edf0f7; font: inherit; }
+  .app-jellyfin .manual-download-panel textarea { min-height: 140px; resize: vertical; }
+  .app-jellyfin .manual-download-panel .manual-start-choice { display: flex; gap: 10px; align-items: flex-start; margin: 18px 0; cursor: pointer; }
+  .app-jellyfin .manual-start-choice input { flex-shrink: 0; margin-top: 3px; width: 18px; height: 18px; accent-color: #b49aef; }
+  .app-jellyfin .manual-start-choice small { display: block; margin-top: 4px; color: #9eabc1; line-height: 1.6; font-weight: 400; }
+  .app-jellyfin .manual-batch { border-top: 1px solid #30384b; margin-top: 26px; padding-top: 18px; }
+  .app-jellyfin .manual-batch summary { cursor: pointer; color: #c7b5f4; margin-bottom: 18px; }
+  .app-jellyfin .settings-scope { padding: 16px 20px; border: 1px solid #3b4257; background: #1b2232; border-radius: 9px; margin-bottom: 24px; color: #bfc9dc; line-height: 1.7; }
+  @media (max-width: 768px) { .app-jellyfin .setting-input, .app-jellyfin .setting-select { width: 100%; flex-basis: auto; } .app-jellyfin .manual-download-panel { padding: 18px; } }
 
   .main-content {
     overflow-y: auto;
@@ -544,14 +604,38 @@ fn inline_styles() -> String {
 
 /// Sidebar navigation component
 fn sidebar(page_title: String) -> Element(a) {
+  let links = case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> [
+      sidebar_link("/subscriptions", "Your library", "Your library", page_title),
+      sidebar_link("/download", "Download", "Download a video", page_title),
+      sidebar_link("/queue", "Queue", "Download queue", page_title),
+      sidebar_link("/history", "History", "History", page_title),
+      sidebar_link("/settings", "Settings", "Advanced settings", page_title),
+    ]
+    _ -> [
+      sidebar_link("/download", "Download", "Download", page_title),
+      sidebar_link("/queue", "Queue", "Queue", page_title),
+      sidebar_link(
+        "/subscriptions",
+        "Subscriptions",
+        "Subscriptions",
+        page_title,
+      ),
+      sidebar_link("/history", "History", "History", page_title),
+      sidebar_link("/settings", "Settings", "Settings", page_title),
+    ]
+  }
   nav([class("nav-sidebar")], [
-    div([class("nav-logo")], [text("GleanDown")]),
-    sidebar_link("/download", "Download", "Download", page_title),
-    sidebar_link("/queue", "Queue", "Queue", page_title),
-    sidebar_link("/subscriptions", "Subscriptions", "Subscriptions", page_title),
-    sidebar_link("/history", "History", "History", page_title),
-    sidebar_link("/settings", "Settings", "Settings", page_title),
+    div([class("nav-logo")], [text(app_name())]),
+    ..links
   ])
+}
+
+fn app_name() -> String {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> "Video Puller"
+    _ -> "GleanDown"
+  }
 }
 
 fn sidebar_link(
@@ -580,10 +664,14 @@ pub fn open_folder_button() -> Element(a) {
         [
           type_("submit"),
           class("px-4 py-2 font-semibold text-sm rounded"),
-          attribute(
-            "style",
-            "background-color: #FF00A0; color: #000000; box-shadow: 0 0 10px #FF00A0;",
-          ),
+          case media_server.from_env() {
+            Ok(media_server.Jellyfin) -> attribute("data-theme", "jellyfin")
+            _ ->
+              attribute(
+                "style",
+                "background-color: #FF00A0; color: #000000; box-shadow: 0 0 10px #FF00A0;",
+              )
+          },
         ],
         [text("Open Folder")],
       ),
@@ -603,33 +691,216 @@ pub fn download_dir_info(output_directory: String) -> Element(a) {
 }
 
 /// Dashboard page content
+pub type FormNotice {
+  FormNotice(is_error: Bool, message: String)
+}
+
+pub type DownloadDraft {
+  DownloadDraft(url: String, urls: String, start_youtube: Bool)
+}
+
 pub fn dashboard_page(
   jobs: List(VideoJob),
   output_directory: String,
 ) -> Element(a) {
-  div([], [
+  dashboard_page_with_feedback(
+    jobs,
+    output_directory,
+    DownloadDraft("", "", True),
+    None,
+  )
+}
+
+pub fn dashboard_page_with_feedback(
+  jobs: List(VideoJob),
+  output_directory: String,
+  draft: DownloadDraft,
+  notice: Option(FormNotice),
+) -> Element(a) {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      jellyfin_download_page(jobs, output_directory, draft, notice)
+    _ ->
+      div([], [
+        form_notice(notice),
+        download_dir_info(output_directory),
+        glean_it_form(draft),
+        job_list(jobs),
+      ])
+  }
+}
+
+fn form_notice(notice: Option(FormNotice)) -> Element(a) {
+  case notice {
+    None -> div([], [])
+    Some(FormNotice(is_error, message)) ->
+      p(
+        [
+          class(
+            "form-feedback"
+            <> case is_error {
+              True -> " is-error"
+              False -> ""
+            },
+          ),
+          attribute("role", case is_error {
+            True -> "alert"
+            False -> "status"
+          }),
+        ],
+        [text(message)],
+      )
+  }
+}
+
+fn jellyfin_download_page(
+  jobs: List(VideoJob),
+  output_directory: String,
+  draft: DownloadDraft,
+  notice: Option(FormNotice),
+) -> Element(a) {
+  let has_error = case notice {
+    Some(FormNotice(True, _)) -> True
+    _ -> False
+  }
+  div([class("download-workspace")], [
+    h1([], [text("Download a video")]),
+    p([class("download-scope")], [
+      text("YouTube links are saved in "),
+      a([href("/subscriptions")], [text("Your library")]),
+      text(" with your subscriptions. Other supported video links use the "),
+      a([href("/queue")], [text("Download queue")]),
+      text(" and the options in "),
+      a([href("/settings")], [text("Advanced settings")]),
+      text("."),
+    ]),
+    form_notice(notice),
     download_dir_info(output_directory),
-    glean_it_form(),
-    job_list(jobs),
+    div([class("manual-download-panel")], [
+      form([attribute("action", "/jobs"), attribute("method", "POST")], [
+        label([attribute("for", "manual-url")], [text("Video URL")]),
+        input([
+          type_("url"),
+          name("url"),
+          attribute("id", "manual-url"),
+          placeholder("https://www.youtube.com/watch?v=…"),
+          attribute("required", ""),
+          attribute("value", draft.url),
+          attribute("autocomplete", "off"),
+          attribute("spellcheck", "false"),
+          attribute("aria-invalid", case has_error && draft.urls == "" {
+            True -> "true"
+            False -> "false"
+          }),
+        ]),
+        manual_youtube_start("manual-start-youtube", draft.start_youtube),
+        button([type_("submit")], [text("Download video")]),
+      ]),
+      details(
+        [
+          class("manual-batch"),
+          case draft.urls != "" {
+            True -> attribute("open", "")
+            False -> attribute("data-default-open", "false")
+          },
+        ],
+        [
+          summary([], [text("Download several videos")]),
+          form(
+            [attribute("action", "/jobs/batch"), attribute("method", "POST")],
+            [
+              label([attribute("for", "manual-urls")], [
+                text("Video URLs, one per line"),
+              ]),
+              textarea(
+                [
+                  name("urls"),
+                  attribute("id", "manual-urls"),
+                  attribute("rows", "7"),
+                  attribute("required", ""),
+                  attribute("spellcheck", "false"),
+                  attribute("aria-invalid", case has_error && draft.urls != "" {
+                    True -> "true"
+                    False -> "false"
+                  }),
+                ],
+                draft.urls,
+              ),
+              manual_youtube_start("batch-start-youtube", draft.start_youtube),
+              button([type_("submit")], [text("Download videos")]),
+            ],
+          ),
+        ],
+      ),
+    ]),
+    case jobs {
+      [] -> div([], [])
+      _ ->
+        div([], [
+          h2([class("text-xl mb-4")], [text("Recent requests")]),
+          job_list(list.take(jobs, 8)),
+        ])
+    },
+    case has_error {
+      True ->
+        script(
+          [],
+          "const invalidField = document.querySelector('.download-workspace [aria-invalid=true]'); if (invalidField) invalidField.focus();",
+        )
+      False -> div([], [])
+    },
   ])
 }
 
-/// Queue page content - shows pending jobs only
+fn manual_youtube_start(id: String, checked: Bool) -> Element(a) {
+  label([class("manual-start-choice"), attribute("for", id)], [
+    input([
+      type_("checkbox"),
+      name("start_downloads"),
+      attribute("id", id),
+      attribute("value", "true"),
+      case checked {
+        True -> attribute("checked", "")
+        False -> attribute("data-unchecked", "true")
+      },
+    ]),
+    span([], [
+      text("Start automatic downloads for YouTube"),
+      html.small([], [
+        text(
+          "Checking this starts or resumes automatic downloads for all your saved YouTube channels. Leaving it unchecked keeps your current YouTube schedule; other video links still enter the queue.",
+        ),
+      ]),
+    ]),
+  ])
+}
+
+/// Queue page content, refreshed while pending or active downloads remain.
 pub fn queue_page(jobs: List(VideoJob)) -> Element(a) {
-  // Check if there are any downloading jobs to enable auto-refresh
-  let has_downloading =
+  let has_work =
     list.any(jobs, fn(job) {
       case job.status {
-        Downloading(_) -> True
+        Pending | Downloading(_) -> True
         _ -> False
       }
     })
 
   div([], [
-    h2([class("text-2xl font-bold mb-6")], [text("Download Queue")]),
+    page_heading("Download Queue"),
+    case media_server.from_env() {
+      Ok(media_server.Jellyfin) ->
+        p([class("download-scope")], [
+          text(
+            "Queued and active downloads from other sites appear here. Follow YouTube downloads in ",
+          ),
+          a([href("/subscriptions")], [text("Your library")]),
+          text("."),
+        ])
+      _ -> div([], [])
+    },
     queue_list(jobs),
     // Auto-refresh script when there are active downloads
-    case has_downloading {
+    case has_work {
       True -> script([], "setTimeout(function() { location.reload(); }, 3000);")
       False -> div([], [])
     },
@@ -643,15 +914,23 @@ pub fn history_page(
   output_directory: String,
 ) -> Element(a) {
   div([], [
-    h2([class("text-2xl font-bold mb-6")], [text("Download History")]),
+    page_heading("Download History"),
     download_dir_info(output_directory),
     filter_tabs(filter),
-    history_list(jobs),
+    history_list(jobs, filter),
   ])
 }
 
+fn page_heading(title: String) -> Element(a) {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      h1([class("text-2xl font-bold mb-6")], [text(title)])
+    _ -> h2([class("text-2xl font-bold mb-6")], [text(title)])
+  }
+}
+
 /// Glean It form with neon pink design
-fn glean_it_form() -> Element(a) {
+fn glean_it_form(draft: DownloadDraft) -> Element(a) {
   div([class("card headline-section")], [
     h1([], [
       span([class("glean-word")], [text("GLEAN:")]),
@@ -668,6 +947,7 @@ fn glean_it_form() -> Element(a) {
         input([
           type_("text"),
           name("url"),
+          attribute("value", draft.url),
           placeholder("Paste Video URL Here"),
           class("url-input"),
           attribute("required", ""),
@@ -683,60 +963,70 @@ fn glean_it_form() -> Element(a) {
       ],
     ),
     // Batch URL form
-    batch_url_form(),
+    batch_url_form(draft.urls),
   ])
 }
 
 /// Batch URL upload form - one URL per line
-fn batch_url_form() -> Element(a) {
-  details([class("advanced-options"), attribute("style", "margin-top: 25px;")], [
-    summary([], [text("Batch Download (Multiple URLs)")]),
-    div([class("advanced-options-content")], [
-      form(
-        [
-          attribute("action", "/jobs/batch"),
-          attribute("method", "POST"),
-        ],
-        [
-          html.textarea(
-            [
-              name("urls"),
-              class("url-input"),
-              attribute("rows", "8"),
-              attribute("required", ""),
-              placeholder(
-                "Paste multiple URLs here, one per line:\nhttps://youtube.com/watch?v=abc123\nhttps://youtube.com/watch?v=xyz789\n...",
-              ),
-              attribute(
-                "style",
-                "width: 100%; resize: vertical; font-family: monospace;",
-              ),
-            ],
-            "",
-          ),
-          p(
-            [
-              class("text-sm text-gray-400"),
-              attribute("style", "margin-top: 10px;"),
-            ],
-            [
-              text(
-                "Each line should contain one video URL. Empty lines will be skipped.",
-              ),
-            ],
-          ),
-          button(
-            [
-              type_("submit"),
-              class("cta-button"),
-              attribute("style", "margin-top: 15px;"),
-            ],
-            [text("DOWNLOAD ALL")],
-          ),
-        ],
-      ),
-    ]),
-  ])
+fn batch_url_form(urls: String) -> Element(a) {
+  details(
+    [
+      class("advanced-options"),
+      attribute("style", "margin-top: 25px;"),
+      case urls != "" {
+        True -> attribute("open", "")
+        False -> attribute("data-collapsed", "true")
+      },
+    ],
+    [
+      summary([], [text("Batch Download (Multiple URLs)")]),
+      div([class("advanced-options-content")], [
+        form(
+          [
+            attribute("action", "/jobs/batch"),
+            attribute("method", "POST"),
+          ],
+          [
+            html.textarea(
+              [
+                name("urls"),
+                class("url-input"),
+                attribute("rows", "8"),
+                attribute("required", ""),
+                placeholder(
+                  "Paste multiple URLs here, one per line:\nhttps://youtube.com/watch?v=abc123\nhttps://youtube.com/watch?v=xyz789\n...",
+                ),
+                attribute(
+                  "style",
+                  "width: 100%; resize: vertical; font-family: monospace;",
+                ),
+              ],
+              urls,
+            ),
+            p(
+              [
+                class("text-sm text-gray-400"),
+                attribute("style", "margin-top: 10px;"),
+              ],
+              [
+                text(
+                  "Each line should contain one video URL. Empty lines will be skipped.",
+                ),
+              ],
+            ),
+            button(
+              [
+                type_("submit"),
+                class("cta-button"),
+                attribute("style", "margin-top: 15px;"),
+              ],
+              [text("DOWNLOAD ALL")],
+            ),
+          ],
+        ),
+      ]),
+    ],
+  )
 }
 
 /// Advanced options expandable section
@@ -810,14 +1100,18 @@ fn empty_queue_state() -> Element(a) {
   div([class("bg-gray-800 rounded-lg shadow-lg px-6 py-8 text-center")], [
     p([class("text-gray-400 text-xl mb-4")], [text("Queue is empty")]),
     p([class("text-gray-400")], [
-      text("All pending downloads have been processed"),
+      text(case media_server.from_env() {
+        Ok(media_server.Jellyfin) ->
+          "There are no queued or active downloads. Completed and failed requests are in History."
+        _ -> "All pending downloads have been processed"
+      }),
     ]),
   ])
 }
 
 /// Filter tabs for history page
 fn filter_tabs(current_filter: String) -> Element(a) {
-  div([class("flex gap-2 mb-6")], [
+  div([class("history-tabs flex gap-2 mb-6")], [
     filter_tab("All", "all", current_filter),
     filter_tab("Completed", "completed", current_filter),
     filter_tab("Failed", "failed", current_filter),
@@ -836,13 +1130,23 @@ fn filter_tab(
     False -> "px-4 py-2 rounded bg-gray-700 text-gray-300 hover:bg-gray-600"
   }
 
-  a([href("/history?filter=" <> filter_value), class(tab_class)], [text(label)])
+  a(
+    [
+      href("/history?filter=" <> filter_value),
+      class(tab_class),
+      case is_active {
+        True -> attribute("aria-current", "page")
+        False -> attribute("data-active", "false")
+      },
+    ],
+    [text(label)],
+  )
 }
 
 /// List of history jobs
-fn history_list(jobs: List(VideoJob)) -> Element(a) {
+fn history_list(jobs: List(VideoJob), filter: String) -> Element(a) {
   case list.is_empty(jobs) {
-    True -> empty_history_state()
+    True -> empty_history_state(filter)
     False ->
       ul(
         [class("list-none grid grid-cols-1 gap-4")],
@@ -852,9 +1156,15 @@ fn history_list(jobs: List(VideoJob)) -> Element(a) {
 }
 
 /// Empty state when history is empty
-fn empty_history_state() -> Element(a) {
+fn empty_history_state(filter: String) -> Element(a) {
   div([class("bg-gray-800 rounded-lg shadow-lg px-6 py-8 text-center")], [
-    p([class("text-gray-400 text-xl mb-4")], [text("No download history")]),
+    p([class("text-gray-400 text-xl mb-4")], [
+      text(case filter {
+        "completed" -> "No completed downloads yet"
+        "failed" -> "No failed downloads"
+        _ -> "No download history"
+      }),
+    ]),
     p([class("text-gray-400")], [
       text("Completed and failed downloads will appear here"),
     ]),
@@ -863,8 +1173,8 @@ fn empty_history_state() -> Element(a) {
 
 /// Individual history card component
 fn history_card(job: VideoJob) -> Element(a) {
-  li([class("bg-gray-800 rounded-lg shadow px-6 py-4")], [
-    div([class("flex items-center justify-between mb-4")], [
+  li([class("job-card bg-gray-800 rounded-lg shadow px-6 py-4")], [
+    div([class("job-heading flex items-center justify-between mb-4")], [
       div([], [
         p([class("font-semibold")], [text(truncate_url(job.url, 60))]),
         p([class("text-sm text-gray-400")], [
@@ -939,8 +1249,8 @@ pub fn show_in_folder_button(file_path: String) -> Element(a) {
 
 /// Individual job card component
 fn job_card(job: VideoJob) -> Element(a) {
-  li([class("bg-gray-800 rounded-lg shadow px-6 py-4")], [
-    div([class("flex items-center justify-between mb-4")], [
+  li([class("job-card bg-gray-800 rounded-lg shadow px-6 py-4")], [
+    div([class("job-heading flex items-center justify-between mb-4")], [
       div([], [
         p([class("font-semibold")], [text(truncate_url(job.url, 60))]),
         p([class("text-sm text-gray-400")], [
@@ -1006,8 +1316,33 @@ pub fn settings_page(
   config: ytdlp.DownloadConfig,
   ytdlp_version: String,
 ) -> Element(a) {
+  settings_page_with_feedback(config, ytdlp_version, None, None)
+}
+
+pub fn settings_page_with_feedback(
+  config: ytdlp.DownloadConfig,
+  ytdlp_version: String,
+  draft: Option(List(#(String, String))),
+  notice: Option(FormNotice),
+) -> Element(a) {
   div([], [
-    h2([class("text-2xl font-bold mb-6")], [text("Download Settings")]),
+    page_heading("Download Settings"),
+    form_notice(notice),
+    case media_server.from_env() {
+      Ok(media_server.Jellyfin) ->
+        p([class("settings-scope")], [
+          text(
+            "These options apply to new queued downloads from other supported sites. They do not change YouTube subscriptions or the Jellyfin library folder. Manage YouTube downloads under ",
+          ),
+          a([href("/subscriptions#subscription-controls")], [
+            text("Your library → Schedule and advanced options"),
+          ]),
+          text(
+            ". Jobs already queued keep the settings they were submitted with.",
+          ),
+        ])
+      _ -> div([], [])
+    },
     // Download Settings Form
     html.form([attribute("method", "POST"), attribute("action", "/settings")], [
       div([class("settings-section")], [
@@ -1032,7 +1367,10 @@ pub fn settings_page(
             class("setting-input"),
             attribute("name", "output_directory"),
             attribute("id", "output_directory"),
-            attribute("value", config.output_directory),
+            attribute(
+              "value",
+              draft_value(draft, "output_directory", config.output_directory),
+            ),
           ]),
         ]),
         // Channel Folders Toggle
@@ -1045,7 +1383,7 @@ pub fn settings_page(
               ],
             ),
             div([class("setting-description")], [
-              text("Create subfolders for each channel (Plex TV show style)"),
+              text("Create subfolders for each channel"),
             ]),
           ]),
           div([class("toggle-container")], [
@@ -1058,7 +1396,13 @@ pub fn settings_page(
                   attribute("id", "use_channel_folders"),
                   attribute("value", "true"),
                 ],
-                case config.use_channel_folders {
+                case
+                  draft_flag(
+                    draft,
+                    "use_channel_folders",
+                    config.use_channel_folders,
+                  )
+                {
                   True -> [attribute("checked", "")]
                   False -> []
                 },
@@ -1088,7 +1432,7 @@ pub fn settings_page(
             class("setting-input"),
             attribute("name", "format"),
             attribute("id", "format"),
-            attribute("value", config.format),
+            attribute("value", draft_value(draft, "format", config.format)),
           ]),
         ]),
         // Max Filesize
@@ -1109,7 +1453,10 @@ pub fn settings_page(
             class("setting-input"),
             attribute("name", "max_filesize"),
             attribute("id", "max_filesize"),
-            attribute("value", config.max_filesize),
+            attribute(
+              "value",
+              draft_value(draft, "max_filesize", config.max_filesize),
+            ),
           ]),
         ]),
         // Audio Only Toggle
@@ -1135,7 +1482,7 @@ pub fn settings_page(
                   attribute("id", "audio_only"),
                   attribute("value", "true"),
                 ],
-                case config.audio_only {
+                case draft_flag(draft, "audio_only", config.audio_only) {
                   True -> [attribute("checked", "")]
                   False -> []
                 },
@@ -1166,48 +1513,11 @@ pub fn settings_page(
               attribute("name", "audio_format"),
               attribute("id", "audio_format"),
             ],
-            [
-              html.option(
-                list.flatten([
-                  [attribute("value", "best")],
-                  case config.audio_format {
-                    ytdlp.BestAudio -> [attribute("selected", "")]
-                    _ -> []
-                  },
-                ]),
-                "Best Available",
-              ),
-              html.option(
-                list.flatten([
-                  [attribute("value", "mp3")],
-                  case config.audio_format {
-                    ytdlp.MP3 -> [attribute("selected", "")]
-                    _ -> []
-                  },
-                ]),
-                "MP3",
-              ),
-              html.option(
-                list.flatten([
-                  [attribute("value", "aac")],
-                  case config.audio_format {
-                    ytdlp.AAC -> [attribute("selected", "")]
-                    _ -> []
-                  },
-                ]),
-                "AAC",
-              ),
-              html.option(
-                list.flatten([
-                  [attribute("value", "opus")],
-                  case config.audio_format {
-                    ytdlp.OPUS -> [attribute("selected", "")]
-                    _ -> []
-                  },
-                ]),
-                "Opus",
-              ),
-            ],
+            audio_format_options(draft_value(
+              draft,
+              "audio_format",
+              ytdlp.audio_format_to_string(config.audio_format),
+            )),
           ),
         ]),
         // Allow Playlist
@@ -1233,7 +1543,9 @@ pub fn settings_page(
                   attribute("id", "allow_playlist"),
                   attribute("value", "true"),
                 ],
-                case config.allow_playlist {
+                case
+                  draft_flag(draft, "allow_playlist", config.allow_playlist)
+                {
                   True -> [attribute("checked", "")]
                   False -> []
                 },
@@ -1271,7 +1583,11 @@ pub fn settings_page(
             attribute("id", "download_timeout_minutes"),
             attribute(
               "value",
-              int.to_string(config.download_timeout_ms / 60_000),
+              draft_value(
+                draft,
+                "download_timeout_minutes",
+                int.to_string(config.download_timeout_ms / 60_000),
+              ),
             ),
             attribute("min", "1"),
             attribute("max", "240"),
@@ -1297,7 +1613,14 @@ pub fn settings_page(
             class("setting-input"),
             attribute("name", "rate_limit_delay_ms"),
             attribute("id", "rate_limit_delay_ms"),
-            attribute("value", int.to_string(config.rate_limit_delay_ms)),
+            attribute(
+              "value",
+              draft_value(
+                draft,
+                "rate_limit_delay_ms",
+                int.to_string(config.rate_limit_delay_ms),
+              ),
+            ),
             attribute("min", "0"),
             attribute("max", "10000"),
           ]),
@@ -1322,7 +1645,10 @@ pub fn settings_page(
             class("setting-input"),
             attribute("name", "bandwidth_limit"),
             attribute("id", "bandwidth_limit"),
-            attribute("value", config.bandwidth_limit),
+            attribute(
+              "value",
+              draft_value(draft, "bandwidth_limit", config.bandwidth_limit),
+            ),
             attribute("placeholder", "Unlimited"),
           ]),
         ]),
@@ -1351,6 +1677,57 @@ pub fn settings_page(
       ]),
     ]),
   ])
+}
+
+fn draft_value(
+  draft: Option(List(#(String, String))),
+  key: String,
+  fallback: String,
+) -> String {
+  case draft {
+    None -> fallback
+    Some(values) -> list.key_find(values, key) |> result.unwrap(fallback)
+  }
+}
+
+fn draft_flag(
+  draft: Option(List(#(String, String))),
+  key: String,
+  fallback: Bool,
+) -> Bool {
+  case draft {
+    None -> fallback
+    Some(values) ->
+      list.any(values, fn(pair) {
+        pair.0 == key && list.contains(["true", "1", "on", "yes"], pair.1)
+      })
+  }
+}
+
+fn audio_format_options(selected: String) -> List(Element(a)) {
+  let formats = [
+    #("best", "Best Available"),
+    #("mp3", "MP3"),
+    #("aac", "AAC"),
+    #("opus", "Opus"),
+  ]
+  let choices =
+    list.map(formats, fn(format) {
+      option(
+        [attribute("value", format.0), selected_attr(selected == format.0)],
+        format.1,
+      )
+    })
+  case list.any(formats, fn(format) { format.0 == selected }) {
+    True -> choices
+    False -> [
+      option(
+        [attribute("value", selected), attribute("selected", "")],
+        "Unsupported value: " <> selected,
+      ),
+      ..choices
+    ]
+  }
 }
 
 /// Error page for 404 and other errors
@@ -1421,7 +1798,9 @@ pub fn subscriptions_page(
             ]),
             p([class("text-sm text-gray-400 mt-2")], [
               text(
-                "Subscription channels are listed in channels.txt beside that folder - one public YouTube channel, playlist or video URL per line, optionally as \"Label = URL\" to name the Plex show. Drop a Google Takeout subscriptions.csv there to import channels without signing in. The upload age limit applies to both poll passes; 0 allows all available history. Independent channels run in parallel up to the configured worker count. Downloads use anonymous requests unless a local YouTube session is configured.",
+                "Add public YouTube channels, playlists or video URLs below, or import your Google Takeout subscriptions. Each channel becomes a show in "
+                <> media_server_name()
+                <> ". The upload age limit applies to both poll passes; 0 allows all available history. Independent channels run in parallel up to the configured worker count. Downloads use anonymous requests unless a local YouTube session is configured.",
               ),
             ]),
             channel_add_form(),
@@ -1435,7 +1814,12 @@ pub fn subscriptions_page(
                       attribute("target", "_blank"),
                       attribute("rel", "noopener noreferrer"),
                     ],
-                    [text("Open YouTube library in Plex")],
+                    [
+                      text(case media_server.from_env() {
+                        Ok(media_server.Jellyfin) -> "Open Jellyfin"
+                        _ -> "Open YouTube library in Plex"
+                      }),
+                    ],
                   ),
                 ])
               None -> div([], [])
@@ -1465,16 +1849,37 @@ pub fn subscriptions_page(
         ),
       ]),
       p([], [
-        text(
-          "Watched-video cleanup runs from the configured Plex library during reconciliation. Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again.",
-        ),
+        text(watched_cleanup_note()),
       ]),
     ]),
     script([], subscription_live_refresh_script()),
   ])
 }
 
-fn channel_import_form() -> Element(a) {
+fn media_server_name() -> String {
+  case media_server.from_env() {
+    Ok(media_server.Plex) -> "Plex"
+    Ok(media_server.Jellyfin) -> "Jellyfin"
+    Error(_) -> "your media server"
+  }
+}
+
+pub fn watched_cleanup_note() -> String {
+  let behavior = case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      case jellyfin.delete_watched_enabled() {
+        False -> "Automatic watched-video deletion is off."
+        True ->
+          "Watched videos for your configured Jellyfin user are deleted during reconciliation. Active playback and in-progress videos are protected."
+      }
+    _ ->
+      "Watched-video cleanup runs from the configured Plex library during reconciliation."
+  }
+  behavior
+  <> " Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again."
+}
+
+pub fn channel_import_form() -> Element(a) {
   form(
     [
       class("channel-import-form"),
@@ -1561,7 +1966,7 @@ pub fn channel_import_result(
   ])
 }
 
-fn subscription_live_refresh_script() -> String {
+pub fn subscription_live_refresh_script() -> String {
   "
   (function(){
     const live = document.getElementById('subscription-live');
@@ -1653,7 +2058,7 @@ pub fn subscription_live_fragment(
 
 /// Compact shell for the rich feed, loaded separately so metadata and library
 /// traversal cannot delay navigation or the four-second status refresh.
-fn subscription_feed_placeholder(library_count: Int) -> Element(a) {
+pub fn subscription_feed_placeholder(library_count: Int) -> Element(a) {
   div(
     [
       attribute("id", "subscription-feed"),
@@ -1679,7 +2084,7 @@ pub fn subscription_feed_fragment(
   )
 }
 
-fn subscription_progress_summary(
+pub fn subscription_progress_summary(
   progress: List(Snapshot),
   poll_running: Bool,
 ) -> Element(a) {
@@ -1905,7 +2310,7 @@ fn subscription_status_banner(status: SubscriptionStatus) -> Element(a) {
 }
 
 /// Subscription settings form
-fn subscription_settings_form(
+pub fn subscription_settings_form(
   config: SubscriptionConfig,
   settings: Settings,
 ) -> Element(a) {
@@ -1920,19 +2325,31 @@ fn subscription_settings_form(
         html.h3([], [text("Subscription Settings")]),
         div([class("setting-row")], [
           div([], [
-            div([class("setting-label")], [
-              text("Maximum upload age (days)"),
-            ]),
-            div([class("setting-description")], [
-              text(
-                "Limits both poll passes to uploads this recent. Set to 0 for unlimited history.",
-              ),
-            ]),
+            label(
+              [class("setting-label"), attribute("for", "subscription-days")],
+              [
+                text("Maximum upload age (days)"),
+              ],
+            ),
+            div(
+              [
+                class("setting-description"),
+                attribute("id", "subscription-days-help"),
+              ],
+              [
+                text(
+                  "0 keeps all available history. A positive value limits downloads to that many days and automatically removes older managed channel videos. Removed video IDs stay archived so they are not downloaded again.",
+                ),
+              ],
+            ),
           ]),
           input([
             type_("number"),
             class("setting-input"),
             name("days"),
+            attribute("id", "subscription-days"),
+            attribute("aria-describedby", "subscription-days-help"),
+            attribute("required", ""),
             attribute("min", "0"),
             attribute("max", "365"),
             attribute("value", int.to_string(settings.days)),
@@ -1940,7 +2357,10 @@ fn subscription_settings_form(
         ]),
         div([class("setting-row")], [
           div([], [
-            div([class("setting-label")], [text("Subscription workers")]),
+            label(
+              [class("setting-label"), attribute("for", "subscription-workers")],
+              [text("Subscription workers")],
+            ),
             div([class("setting-description")], [
               text("Maximum simultaneous download workers"),
             ]),
@@ -1949,6 +2369,8 @@ fn subscription_settings_form(
             type_("number"),
             class("setting-input"),
             name("workers"),
+            attribute("id", "subscription-workers"),
+            attribute("required", ""),
             attribute("min", "1"),
             attribute("max", "16"),
             attribute("value", int.to_string(settings.workers)),
@@ -1956,7 +2378,13 @@ fn subscription_settings_form(
         ]),
         div([class("setting-row")], [
           div([], [
-            div([class("setting-label")], [text("Skip restricted videos")]),
+            label(
+              [
+                class("setting-label"),
+                attribute("for", "subscription-skip-restricted"),
+              ],
+              [text("Skip restricted videos")],
+            ),
             div([class("setting-description")], [
               text(
                 "Skip premium-only and channel-members-only uploads. Videos without availability metadata still pass.",
@@ -1967,6 +2395,7 @@ fn subscription_settings_form(
             input([
               type_("checkbox"),
               name("skip_restricted"),
+              attribute("id", "subscription-skip-restricted"),
               attribute("value", "true"),
               case settings.skip_restricted {
                 True -> attribute("checked", "")
@@ -1979,7 +2408,10 @@ fn subscription_settings_form(
         // Enable toggle
         div([class("setting-row")], [
           div([], [
-            div([class("setting-label")], [text("Enable Auto-Download")]),
+            label(
+              [class("setting-label"), attribute("for", "subscription-enabled")],
+              [text("Enable Auto-Download")],
+            ),
             div([class("setting-description")], [
               text(
                 "Run the ytdl-sub engine over the configured channels and download new videos",
@@ -1990,6 +2422,7 @@ fn subscription_settings_form(
             input([
               type_("checkbox"),
               name("enabled"),
+              attribute("id", "subscription-enabled"),
               attribute("value", "true"),
               case config.enabled {
                 True -> attribute("checked", "")
@@ -2002,62 +2435,25 @@ fn subscription_settings_form(
         // Poll interval
         div([class("setting-row")], [
           div([], [
-            div([class("setting-label")], [text("Check Interval")]),
+            label(
+              [
+                class("setting-label"),
+                attribute("for", "subscription-interval"),
+              ],
+              [text("Check Interval")],
+            ),
             div([class("setting-description")], [
               text("How often to check for new videos"),
             ]),
           ]),
-          select([name("poll_interval_minutes"), class("setting-input")], [
-            option(
-              [
-                attribute("value", "15"),
-                selected_attr(config.poll_interval_minutes == 15),
-              ],
-              "Every 15 minutes",
-            ),
-            option(
-              [
-                attribute("value", "30"),
-                selected_attr(config.poll_interval_minutes == 30),
-              ],
-              "Every 30 minutes",
-            ),
-            option(
-              [
-                attribute("value", "60"),
-                selected_attr(config.poll_interval_minutes == 60),
-              ],
-              "Every hour",
-            ),
-            option(
-              [
-                attribute("value", "120"),
-                selected_attr(config.poll_interval_minutes == 120),
-              ],
-              "Every 2 hours",
-            ),
-            option(
-              [
-                attribute("value", "360"),
-                selected_attr(config.poll_interval_minutes == 360),
-              ],
-              "Every 6 hours",
-            ),
-            option(
-              [
-                attribute("value", "720"),
-                selected_attr(config.poll_interval_minutes == 720),
-              ],
-              "Every 12 hours",
-            ),
-            option(
-              [
-                attribute("value", "1440"),
-                selected_attr(config.poll_interval_minutes == 1440),
-              ],
-              "Once daily",
-            ),
-          ]),
+          select(
+            [
+              name("poll_interval_minutes"),
+              class("setting-input"),
+              attribute("id", "subscription-interval"),
+            ],
+            subscription_interval_options(config.poll_interval_minutes),
+          ),
         ]),
       ]),
       // Save button
@@ -2075,6 +2471,44 @@ fn subscription_settings_form(
   )
 }
 
+fn subscription_interval_options(selected: Int) -> List(Element(a)) {
+  let intervals = [
+    #(15, "Every 15 minutes"),
+    #(30, "Every 30 minutes"),
+    #(60, "Every hour"),
+    #(120, "Every 2 hours"),
+    #(360, "Every 6 hours"),
+    #(720, "Every 12 hours"),
+    #(1440, "Once daily"),
+  ]
+  let choices =
+    list.map(intervals, fn(interval) {
+      option(
+        [
+          attribute("value", int.to_string(interval.0)),
+          selected_attr(selected == interval.0),
+        ],
+        interval.1,
+      )
+    })
+  case list.any(intervals, fn(interval) { interval.0 == selected }) {
+    True -> choices
+    False -> [
+      option(
+        [
+          attribute("value", int.to_string(selected)),
+          attribute("selected", ""),
+        ],
+        case selected > 0 {
+          True -> "Every " <> int.to_string(selected) <> " minutes (current)"
+          False -> "Invalid saved interval — choose a new interval"
+        },
+      ),
+      ..choices
+    ]
+  }
+}
+
 /// Subscription feed list showing recent downloads
 pub fn subscription_feed_list(videos: List(FeedCard)) -> Element(a) {
   div([class("feed-section mt-6")], [
@@ -2085,9 +2519,12 @@ pub fn subscription_feed_list(videos: List(FeedCard)) -> Element(a) {
     case list.is_empty(videos) {
       True ->
         p([class("text-gray-400")], [
-          text(
-            "No downloads recorded yet. Enable subscriptions and click Refresh Now to pull the channel list.",
-          ),
+          text(case media_server.from_env() {
+            Ok(media_server.Jellyfin) ->
+              "Your completed videos will appear here. Add a channel or import your subscriptions file above; Download status shows what happens next."
+            _ ->
+              "No downloads recorded yet. Enable subscriptions and click Refresh Now to pull the channel list."
+          }),
         ])
       False ->
         ul([class("feed-grid list-none")], list.map(videos, seen_video_card))
@@ -2098,6 +2535,14 @@ pub fn subscription_feed_list(videos: List(FeedCard)) -> Element(a) {
 /// Individual title-first video card in the YouTube-style grid.
 fn seen_video_card(card: FeedCard) -> Element(a) {
   let FeedCard(video, plex_url, description, view_count) = card
+  let is_jellyfin = media_server.from_env() == Ok(media_server.Jellyfin)
+  // The facade supplies links from the selected media server's own index.
+  // Name the destination explicitly when falling back to the online original.
+  let primary_label = case is_jellyfin, plex_url {
+    True, Some(_) -> "Open in Jellyfin: " <> video.title
+    True, None -> "Open original on YouTube: " <> video.title
+    False, _ -> "Open " <> video.title
+  }
   let source_url = video_source_url(video)
   let primary_url = case plex_url {
     Some(url) -> Some(url)
@@ -2137,7 +2582,7 @@ fn seen_video_card(card: FeedCard) -> Element(a) {
             class("feed-primary-link"),
             attribute("target", "_blank"),
             attribute("rel", "noopener noreferrer"),
-            attribute("aria-label", "Open " <> video.title),
+            attribute("aria-label", primary_label),
           ],
           [thumbnail_frame],
         )
@@ -2153,6 +2598,7 @@ fn seen_video_card(card: FeedCard) -> Element(a) {
                 class("feed-title-link"),
                 attribute("target", "_blank"),
                 attribute("rel", "noopener noreferrer"),
+                attribute("aria-label", primary_label),
               ],
               [text(video.title)],
             )
@@ -2189,8 +2635,21 @@ fn seen_video_card(card: FeedCard) -> Element(a) {
         _ -> div([], [])
       },
       div([class("feed-card-actions")], [
-        case plex_url {
-          Some(_) ->
+        case is_jellyfin, plex_url {
+          True, Some(url) ->
+            a(
+              [
+                href(url),
+                class("feed-source-link"),
+                attribute("target", "_blank"),
+                attribute("rel", "noopener noreferrer"),
+              ],
+              [text("Open in Jellyfin ↗")],
+            )
+          _, _ -> div([], [])
+        },
+        case is_jellyfin || plex_url != None {
+          True ->
             case source_url {
               Some(url) ->
                 a(
@@ -2200,11 +2659,16 @@ fn seen_video_card(card: FeedCard) -> Element(a) {
                     attribute("target", "_blank"),
                     attribute("rel", "noopener noreferrer"),
                   ],
-                  [text("YouTube ↗")],
+                  [
+                    text(case is_jellyfin {
+                      True -> "YouTube original ↗"
+                      False -> "YouTube ↗"
+                    }),
+                  ],
                 )
               None -> div([], [])
             }
-          None -> div([], [])
+          False -> div([], [])
         },
         span([class("feed-status")], [text(status_text)]),
       ]),

@@ -101,6 +101,7 @@ fn prune_labels(
           use removed <- result.try(prune_show(
             show,
             layout.library_dir,
+            layout.root,
             cutoff,
             pinned_ids,
           ))
@@ -120,6 +121,7 @@ fn prune_labels(
 fn prune_show(
   show: String,
   library_dir: String,
+  data_root: String,
   cutoff: Int,
   pinned_ids: List(String),
 ) -> Result(List(String), String) {
@@ -129,7 +131,13 @@ fn prune_show(
       let seasons =
         list.filter(entries, fn(name) { real_directory(show <> "/" <> name) })
       list.try_map(seasons, fn(season) {
-        prune_season(show <> "/" <> season, library_dir, cutoff, pinned_ids)
+        prune_season(
+          show <> "/" <> season,
+          library_dir,
+          data_root,
+          cutoff,
+          pinned_ids,
+        )
       })
       |> result.map(list.flatten)
     }
@@ -139,6 +147,7 @@ fn prune_show(
 fn prune_season(
   season: String,
   library_dir: String,
+  data_root: String,
   cutoff: Int,
   pinned_ids: List(String),
 ) -> Result(List(String), String) {
@@ -159,10 +168,7 @@ fn prune_season(
       list.try_map(old_media, fn(name) {
         let path = season <> "/" <> name
         let video = ytdl_sub.to_discovered_video(library_dir, path)
-        use _ <- result.try(record_completion(
-          video.video_id,
-          layout_root(library_dir),
-        ))
+        use _ <- result.try(record_completion(video.video_id, data_root))
         use _ <- result.try(delete_episode_files(season, name))
         Ok(video.video_id)
       })
@@ -181,13 +187,6 @@ fn record_completion(
       |> result.map_error(fn(_) {
         "cannot record expired video completion before deletion"
       })
-  }
-}
-
-fn layout_root(library_dir: String) -> String {
-  case string.ends_with(library_dir, "/library") {
-    True -> string.drop_end(library_dir, string.length("/library"))
-    False -> library_dir
   }
 }
 

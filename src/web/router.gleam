@@ -50,6 +50,16 @@ fn route(req: Request, ctx: Context) -> Response {
       handlers.import_subscription_channels(req, ctx)
     http.Post, ["subscriptions", "channels", "add"] ->
       handlers.add_subscription_channel(req, ctx)
+    http.Get, ["subscriptions", "template.txt"] ->
+      handlers.subscription_file_template(req, ctx)
+    http.Get, ["subscriptions", "export.txt"] ->
+      handlers.export_subscription_channels(req, ctx)
+    http.Post, ["subscriptions", "channels", "upload"] ->
+      handlers.upload_subscription_channels(req, ctx)
+    http.Post, ["subscriptions", "start"] ->
+      handlers.start_subscription_downloads(req, ctx)
+    http.Post, ["subscriptions", "pause"] ->
+      handlers.pause_subscription_downloads(req, ctx)
 
     // Update subscription settings
     http.Post, ["subscriptions", "settings"] ->

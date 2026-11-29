@@ -3,7 +3,8 @@
 /// Contains all the request handlers for the web application.
 /// Handlers interact with the database through the context.
 import core/subscription_manager
-import domain/core_types.{Completed, Failed}
+import domain/core_types.{Completed, Downloading, Failed, Pending}
+import domain/media_server
 import domain/subscription_types.{
   type SeenVideo, type SubscriptionStatus, SeenVideo,
 }
@@ -18,8 +19,9 @@ import engine/youtube_session
 import engine/ytdl_sub
 import engine/ytdlp
 import envoy
+import gleam/bit_array
+import gleam/bytes_tree
 import gleam/erlang/process
-import gleam/http/request
 import gleam/int
 import gleam/io
 import gleam/json
@@ -27,13 +29,17 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
 import infra/db
+import infra/jellyfin
+import infra/platform
 import infra/repo
 import infra/subscription_repo
 import lustre/attribute.{class}
 import lustre/element.{type Element, text, to_document_string}
 import lustre/element/html.{a, div, h2, li, p, ul}
 import simplifile
+import web/jellyfin_setup
 import web/library_feed
 import web/middleware.{type Context, html_response, json_response, redirect}
 import web/templates
@@ -123,13 +129,27 @@ fn check_database_connection(conn: db.Db) -> Result(Nil, db.DbError) {
 
 /// Dashboard handler - shows list of all jobs
 pub fn dashboard(_req: Request, ctx: Context) -> Response {
+  render_download_form(ctx, 200, templates.DownloadDraft("", "", True), None)
+}
+
+fn render_download_form(
+  ctx: Context,
+  status: Int,
+  draft: templates.DownloadDraft,
+  notice: Option(templates.FormNotice),
+) -> Response {
   case repo.list_jobs(ctx.db, None) {
     Ok(jobs) -> {
       templates.layout(
         "Download",
-        templates.dashboard_page(jobs, ctx.output_directory),
+        templates.dashboard_page_with_feedback(
+          jobs,
+          current_download_config(ctx).output_directory,
+          draft,
+          notice,
+        ),
       )
-      |> html_response(200, _)
+      |> html_response(status, _)
     }
     Error(err) -> {
       io.println("Failed to fetch jobs: " <> string.inspect(err))
@@ -142,60 +162,85 @@ pub fn dashboard(_req: Request, ctx: Context) -> Response {
   }
 }
 
+fn download_draft(values: List(#(String, String))) -> templates.DownloadDraft {
+  templates.DownloadDraft(
+    list.key_find(values, "url") |> result.unwrap(""),
+    list.key_find(values, "urls") |> result.unwrap(""),
+    get_form_bool(values, "start_downloads"),
+  )
+}
+
+fn download_error(
+  ctx: Context,
+  status: Int,
+  draft: templates.DownloadDraft,
+  message: String,
+) -> Response {
+  render_download_form(
+    ctx,
+    status,
+    draft,
+    Some(templates.FormNotice(True, message)),
+  )
+}
+
 /// Create a new job from form submission
 pub fn create_job(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-
-  // Extract URL from form data
-  let url =
-    form_data.values
-    |> list.find(fn(pair) { pair.0 == "url" })
-    |> result.map(fn(pair) { pair.1 })
-
-  case url {
-    Ok(url_value) -> {
+  let draft = download_draft(form_data.values)
+  case list.key_find(form_data.values, "url") {
+    Ok(url_value) ->
       case validate_video_url(url_value) {
         Ok(validated_url) -> {
           case youtube_subscription_request(ctx, validated_url) {
-            Some(channel) -> stage_video_requests(ctx, [channel])
+            Some(channel) ->
+              case media_server.from_env() {
+                Ok(media_server.Jellyfin) ->
+                  save_added_channels(
+                    ctx,
+                    [channel],
+                    draft.start_youtube,
+                    False,
+                    Some(jellyfin_setup.Draft(
+                      draft.url,
+                      "",
+                      draft.start_youtube,
+                    )),
+                  )
+                _ -> stage_video_requests(ctx, [channel])
+              }
             None -> {
-              // Generate a new job ID and timestamp
               let job_id = generate_job_id()
               let timestamp = get_timestamp()
 
               case repo.insert_job(ctx.db, job_id, validated_url, timestamp) {
                 Ok(_) -> {
                   io.println("Created job: " <> types.job_id_to_string(job_id))
-                  redirect(to: "/")
+                  redirect(to: "/queue")
                 }
                 Error(err) -> {
                   io.println("Failed to create job: " <> string.inspect(err))
-                  templates.layout(
-                    "Error",
-                    templates.error_page(500, "Failed to create job"),
+                  download_error(
+                    ctx,
+                    500,
+                    draft,
+                    "The download could not be queued. Your link is still below; try again.",
                   )
-                  |> html_response(500, _)
                 }
               }
             }
           }
         }
-        Error(reason) -> {
-          templates.layout(
-            "Invalid URL",
-            templates.error_page(400, "Invalid URL: " <> reason),
-          )
-          |> html_response(400, _)
-        }
+        Error(reason) ->
+          download_error(ctx, 400, draft, "Invalid URL: " <> reason)
       }
-    }
-    Error(_) -> {
-      templates.layout(
-        "Missing URL",
-        templates.error_page(400, "URL is required"),
+    Error(_) ->
+      download_error(
+        ctx,
+        400,
+        draft,
+        "Missing URL: URL is required. Paste a complete video link below.",
       )
-      |> html_response(400, _)
-    }
   }
 }
 
@@ -205,113 +250,110 @@ pub fn get_job(_req: Request, _ctx: Context, _id: String) -> Response {
   redirect(to: "/")
 }
 
-/// Create multiple jobs from batch URL submission (one URL per line)
+/// Validate every line before any channel or job is written.
 pub fn create_batch_jobs(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-
-  // Extract URLs from form data (textarea content)
-  let urls_text =
-    form_data.values
-    |> list.find(fn(pair) { pair.0 == "urls" })
-    |> result.map(fn(pair) { pair.1 })
-
-  case urls_text {
-    Ok(text) -> {
-      // Split by newlines and filter empty lines
-      let urls =
-        text
-        |> string.split("\n")
-        |> list.map(string.trim)
-        |> list.filter(fn(line) { !string.is_empty(line) })
-
-      case list.is_empty(urls) {
-        True -> {
-          templates.layout(
-            "No URLs",
-            templates.error_page(400, "No valid URLs provided"),
-          )
-          |> html_response(400, _)
-        }
-        False -> {
-          // Validate all URLs first
-          let validated =
-            list.filter_map(urls, fn(url) {
-              case validate_video_url(url) {
-                Ok(valid_url) -> Ok(valid_url)
-                Error(_) -> Error(Nil)
-              }
-            })
-
-          let total_count = list.length(urls)
-          let valid_count = list.length(validated)
-
-          case valid_count {
-            0 -> {
-              templates.layout(
-                "No Valid URLs",
-                templates.error_page(
-                  400,
-                  "No valid URLs provided (0/"
-                    <> int.to_string(total_count)
-                    <> " were valid)",
-                ),
-              )
-              |> html_response(400, _)
+  let draft = download_draft(form_data.values)
+  case validate_batch_urls(draft.urls) {
+    Error(message) -> download_error(ctx, 400, draft, message)
+    Ok(urls) -> {
+      let youtube =
+        list.filter_map(urls, fn(url) {
+          youtube_subscription_request(ctx, url) |> option.to_result(Nil)
+        })
+      let other =
+        list.filter(urls, fn(url) {
+          youtube_subscription_request(ctx, url) == None
+        })
+      let saved = case youtube, media_server.from_env() {
+        [], _ -> Ok(Nil)
+        _, Ok(media_server.Jellyfin) ->
+          persist_added_channels(ctx, youtube, draft.start_youtube)
+          |> result.replace(Nil)
+          |> result.map_error(fn(error) {
+            case error {
+              ChannelsNotSaved(message) ->
+                "Your YouTube links could not be saved. " <> message
+              ChannelsSavedButPaused(message) ->
+                "Your YouTube links were saved, but downloads could not start. "
+                <> message
+                <> " No other-site downloads were queued. Use Your library to start the saved links."
             }
-            _ -> {
-              let youtube =
-                list.filter_map(validated, fn(url) {
-                  youtube_subscription_request(ctx, url)
-                  |> option.to_result(Nil)
-                })
-              let other =
-                list.filter(validated, fn(url) {
-                  youtube_subscription_request(ctx, url) == None
-                })
-              case persist_video_requests(ctx, youtube) {
-                Error(error) -> channel_import_error(error)
-                Ok(_) -> {
-                  // Use batch insert for efficiency (handles 500+ URLs efficiently)
-                  let timestamp = get_timestamp()
-                  case repo.insert_jobs_batch(ctx.db, other, timestamp) {
-                    Ok(inserted_count) -> {
-                      io.println(
-                        "Batch created: "
-                        <> int.to_string(inserted_count)
-                        <> " jobs (from "
-                        <> int.to_string(valid_count)
-                        <> " valid URLs out of "
-                        <> int.to_string(total_count)
-                        <> " total)",
-                      )
-                      // Redirect to queue page to show the new jobs
-                      redirect(to: case youtube {
-                        [] -> "/queue"
-                        _ -> "/subscriptions"
-                      })
-                    }
-                    Error(err) -> {
-                      io.println("Batch insert failed: " <> string.inspect(err))
-                      templates.layout(
-                        "Error",
-                        templates.error_page(500, "Failed to create batch jobs"),
-                      )
-                      |> html_response(500, _)
-                    }
+          })
+        _, _ -> persist_video_requests(ctx, youtube)
+      }
+      case saved {
+        Error(message) -> download_error(ctx, 503, draft, message)
+        Ok(_) ->
+          case repo.insert_jobs_batch(ctx.db, other, get_timestamp()) {
+            Ok(_) ->
+              redirect(to: case other, youtube, media_server.from_env() {
+                [], _, Ok(media_server.Jellyfin) ->
+                  "/subscriptions?notice="
+                  <> case draft.start_youtube {
+                    True -> "links-started"
+                    False -> "links-added"
                   }
-                }
-              }
+                [], _, _ -> "/subscriptions"
+                _, [], _ -> "/queue"
+                _, _, _ ->
+                  "/queue?youtube="
+                  <> case draft.start_youtube {
+                    True -> "started"
+                    False -> "saved"
+                  }
+              })
+            Error(error) -> {
+              io.println("Batch insert failed: " <> string.inspect(error))
+              download_error(
+                ctx,
+                500,
+                draft,
+                "The queue could not save every link. Check Queue before retrying; some links may already be queued. "
+                  <> case youtube {
+                  [] -> "Your pasted links are still below."
+                  _ -> "Your YouTube links are saved in Your library."
+                },
+              )
             }
           }
-        }
       }
     }
-    Error(_) -> {
-      templates.layout(
-        "Missing URLs",
-        templates.error_page(400, "URLs are required"),
+  }
+}
+
+fn validate_batch_urls(content: String) -> Result(List(String), String) {
+  case string.byte_size(content) > channel_import.subscription_file_max_bytes {
+    True -> Error("Use a batch smaller than 256 KiB. No links were added.")
+    False -> {
+      use urls <- result.try(
+        content
+        |> string.split("\n")
+        |> list.index_map(fn(line, index) { #(string.trim(line), index + 1) })
+        |> list.try_fold([], fn(urls, row) {
+          let #(line, number) = row
+          case line {
+            "" -> Ok(urls)
+            _ ->
+              validate_video_url(line)
+              |> result.map(fn(url) { [url, ..urls] })
+              |> result.map_error(fn(message) {
+                "Line "
+                <> int.to_string(number)
+                <> ": "
+                <> message
+                <> ". No links were added. Correct this line and submit the batch again."
+              })
+          }
+        }),
       )
-      |> html_response(400, _)
+      case urls {
+        [] ->
+          Error(
+            "Paste at least one complete video URL, one per line. No links were added.",
+          )
+        _ -> Ok(list.reverse(urls))
+      }
     }
   }
 }
@@ -322,11 +364,11 @@ fn youtube_subscription_request(
   ctx: Context,
   url: String,
 ) -> Option(ytdl_sub.Channel) {
-  case ctx.subscription_manager {
-    None -> None
-    Some(_) ->
-      case channel_import.parse_channels(url) {
-        [channel] -> Some(channel)
+  case ctx.subscription_manager, media_server.from_env() {
+    None, Ok(media_server.Plex) -> None
+    _, _ ->
+      case channel_import.parse_subscription_file(url) {
+        Ok([channel]) -> Some(channel)
         _ -> None
       }
   }
@@ -362,11 +404,39 @@ fn stage_video_requests(
   }
 }
 
-/// Queue page handler - shows pending jobs only
-pub fn queue(_req: Request, ctx: Context) -> Response {
-  case repo.list_jobs(ctx.db, option.Some("pending")) {
-    Ok(jobs) -> {
-      templates.layout("Queue", templates.queue_page(jobs))
+/// Queue page handler - keep queued and active work visible until it finishes.
+pub fn queue(req: Request, ctx: Context) -> Response {
+  case repo.list_jobs(ctx.db, None) {
+    Ok(all_jobs) -> {
+      let jobs =
+        list.filter(all_jobs, fn(job) {
+          case job.status {
+            Pending | Downloading(_) -> True
+            _ -> False
+          }
+        })
+      let youtube_notice = case
+        wisp.get_query(req) |> list.key_find("youtube")
+      {
+        Ok("started") ->
+          "Your YouTube links are saved in Your library; automatic downloads are enabled. Other-site downloads appear below."
+        Ok("saved") ->
+          "Your YouTube links are saved in Your library. Their download schedule was left unchanged. Other-site downloads appear below."
+        _ -> ""
+      }
+      templates.layout(
+        "Queue",
+        div([], [
+          case youtube_notice {
+            "" -> text("")
+            _ ->
+              p([class("form-notice"), attribute.attribute("role", "status")], [
+                text(youtube_notice),
+              ])
+          },
+          templates.queue_page(jobs),
+        ]),
+      )
       |> html_response(200, _)
     }
     Error(err) -> {
@@ -381,10 +451,12 @@ pub fn queue(_req: Request, ctx: Context) -> Response {
 }
 
 /// History page handler - shows completed and failed jobs
-pub fn history(_req: Request, ctx: Context) -> Response {
-  // For now, show all completed and failed jobs
-  // TODO: Implement filter from query params when needed
-  let filter = "all"
+pub fn history(req: Request, ctx: Context) -> Response {
+  let filter = case wisp.get_query(req) |> list.key_find("filter") {
+    Ok("completed") -> "completed"
+    Ok("failed") -> "failed"
+    _ -> "all"
+  }
 
   // Fetch all jobs and filter to completed/failed
   case repo.list_jobs(ctx.db, option.None) {
@@ -392,15 +464,20 @@ pub fn history(_req: Request, ctx: Context) -> Response {
       // Filter to only show completed or failed jobs
       let history_jobs =
         list.filter(all_jobs, fn(job) {
-          case job.status {
-            Completed | Failed(_) -> True
-            _ -> False
+          case job.status, filter {
+            Completed, "all" | Completed, "completed" -> True
+            Failed(_), "all" | Failed(_), "failed" -> True
+            _, _ -> False
           }
         })
 
       templates.layout(
         "History",
-        templates.history_page(history_jobs, filter, ctx.output_directory),
+        templates.history_page(
+          history_jobs,
+          filter,
+          current_download_config(ctx).output_directory,
+        ),
       )
       |> html_response(200, _)
     }
@@ -421,28 +498,41 @@ pub fn about(_req: Request, _ctx: Context) -> Response {
   |> html_response(200, _)
 }
 
-/// Settings page handler - load config from database
-pub fn settings(_req: Request, ctx: Context) -> Response {
-  case repo.get_download_config(ctx.db) {
-    Ok(config) -> {
-      let config = effective_download_config(config, ctx.output_directory)
-      templates.layout(
-        "Settings",
-        templates.settings_page(config, get_ytdlp_version()),
-      )
-      |> html_response(200, _)
-    }
-    Error(_) -> {
-      // Fallback to default config if database read fails
-      let config =
-        effective_download_config(ytdlp.default_config(), ctx.output_directory)
-      templates.layout(
-        "Settings",
-        templates.settings_page(config, get_ytdlp_version()),
-      )
-      |> html_response(200, _)
-    }
+/// Settings page handler - load config from database.
+pub fn settings(req: Request, ctx: Context) -> Response {
+  let notice = case wisp.get_query(req) |> list.key_find("saved") {
+    Ok("true") ->
+      Some(templates.FormNotice(
+        False,
+        "Download settings saved. New other-site downloads use these settings; active downloads keep their existing settings.",
+      ))
+    _ -> None
   }
+  render_download_settings(ctx, 200, None, notice)
+}
+
+fn current_download_config(ctx: Context) -> ytdlp.DownloadConfig {
+  repo.get_download_config(ctx.db)
+  |> result.unwrap(ytdlp.default_config())
+  |> effective_download_config(ctx.output_directory)
+}
+
+fn render_download_settings(
+  ctx: Context,
+  status: Int,
+  draft: Option(List(#(String, String))),
+  notice: Option(templates.FormNotice),
+) -> Response {
+  templates.layout(
+    "Settings",
+    templates.settings_page_with_feedback(
+      current_download_config(ctx),
+      get_ytdlp_version(),
+      draft,
+      notice,
+    ),
+  )
+  |> html_response(status, _)
 }
 
 fn effective_download_config(
@@ -455,103 +545,250 @@ fn effective_download_config(
         ..config,
         output_directory: configured_output_directory,
       )
-    False -> config
+    False ->
+      ytdlp.resolve_output_directory(config, ytdl_sub.layout_from_env().root)
   }
 }
 
-/// Update download settings handler
+/// Save only fully validated settings; an invalid form keeps every draft value.
 pub fn update_settings(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
+  case parse_download_settings(form_data.values, ctx) {
+    Error(message) ->
+      render_download_settings(
+        ctx,
+        400,
+        Some(form_data.values),
+        Some(templates.FormNotice(
+          True,
+          message <> " Your settings have not changed.",
+        )),
+      )
+    Ok(config) ->
+      case repo.update_download_config(ctx.db, config, get_timestamp()) {
+        Ok(_) -> redirect("/settings?saved=true")
+        Error(error) -> {
+          io.println(
+            "Failed to save download settings: " <> string.inspect(error),
+          )
+          render_download_settings(
+            ctx,
+            500,
+            Some(form_data.values),
+            Some(templates.FormNotice(
+              True,
+              "The settings could not be saved. Your draft is still below; try again.",
+            )),
+          )
+        }
+      }
+  }
+}
 
-  // Parse form fields with defaults
-  let output_directory =
-    get_form_string(form_data.values, "output_directory", ctx.output_directory)
-  let format =
+fn parse_download_settings(
+  values: List(#(String, String)),
+  ctx: Context,
+) -> Result(ytdlp.DownloadConfig, String) {
+  let current = current_download_config(ctx)
+  use output_directory <- result.try(validate_setting_text(
+    get_form_string(values, "output_directory", current.output_directory),
+    "Download directory",
+    4096,
+  ))
+  use format <- result.try(validate_setting_text(
+    get_form_string(values, "format", current.format),
+    "Video format",
+    2048,
+  ))
+  use max_filesize <- result.try(validate_byte_quantity(
+    get_form_string(values, "max_filesize", current.max_filesize),
+    "Maximum file size",
+    False,
+  ))
+  use bandwidth_limit <- result.try(validate_byte_quantity(
+    get_form_string(values, "bandwidth_limit", current.bandwidth_limit),
+    "Bandwidth limit",
+    True,
+  ))
+  use timeout <- result.try(form_bounded_int(
+    values,
+    "download_timeout_minutes",
+    "Download timeout",
+    current.download_timeout_ms / 60_000,
+    1,
+    240,
+  ))
+  use delay <- result.try(form_bounded_int(
+    values,
+    "rate_limit_delay_ms",
+    "Rate limit delay",
+    current.rate_limit_delay_ms,
+    0,
+    10_000,
+  ))
+  let audio_choice =
     get_form_string(
-      form_data.values,
-      "format",
-      "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-    )
-  let max_filesize = get_form_string(form_data.values, "max_filesize", "2G")
-  let audio_only = get_form_bool(form_data.values, "audio_only")
-  let audio_format =
-    ytdlp.string_to_audio_format(get_form_string(
-      form_data.values,
+      values,
       "audio_format",
-      "best",
-    ))
-  let allow_playlist = get_form_bool(form_data.values, "allow_playlist")
-  let download_timeout_minutes =
-    get_form_int(form_data.values, "download_timeout_minutes", 30)
-  let rate_limit_delay_ms =
-    get_form_int(form_data.values, "rate_limit_delay_ms", 500)
-  let bandwidth_limit = get_form_string(form_data.values, "bandwidth_limit", "")
-  let use_channel_folders =
-    get_form_bool(form_data.values, "use_channel_folders")
-
-  // Build the config
-  let config =
+      ytdlp.audio_format_to_string(current.audio_format),
+    )
+  use audio_format <- result.try(case string.lowercase(audio_choice) {
+    "best" | "mp3" | "aac" | "opus" ->
+      Ok(ytdlp.string_to_audio_format(audio_choice))
+    _ -> Error("Choose Best Available, MP3, AAC, or Opus for the audio format.")
+  })
+  Ok(
     ytdlp.DownloadConfig(
       output_directory: output_directory,
       format: format,
       max_filesize: max_filesize,
-      audio_only: audio_only,
+      audio_only: get_form_bool(values, "audio_only"),
       audio_format: audio_format,
-      allow_playlist: allow_playlist,
-      download_timeout_ms: download_timeout_minutes * 60_000,
-      rate_limit_delay_ms: rate_limit_delay_ms,
+      allow_playlist: get_form_bool(values, "allow_playlist"),
+      download_timeout_ms: timeout * 60_000,
+      rate_limit_delay_ms: delay,
       bandwidth_limit: bandwidth_limit,
-      use_channel_folders: use_channel_folders,
+      use_channel_folders: get_form_bool(values, "use_channel_folders"),
     )
+    |> ytdlp.resolve_output_directory(ytdl_sub.layout_from_env().root),
+  )
+}
 
-  // Get current timestamp
-  let timestamp = get_timestamp()
-
-  // Save to database
-  case repo.update_download_config(ctx.db, config, timestamp) {
-    Ok(_) -> {
-      io.println("✅ Download settings updated")
-      redirect("/settings")
-    }
-    Error(err) -> {
-      io.println("❌ Failed to save settings: " <> string.inspect(err))
-      templates.layout(
-        "Error",
-        templates.error_page(500, "Failed to save settings"),
+fn validate_setting_text(
+  value: String,
+  label: String,
+  maximum: Int,
+) -> Result(String, String) {
+  case
+    value != ""
+    && string.length(value) <= maximum
+    && !list.any(["\n", "\r", "\u{0}"], fn(character) {
+      string.contains(value, character)
+    })
+  {
+    True -> Ok(value)
+    False ->
+      Error(
+        label
+        <> " is required and must be one line of at most "
+        <> int.to_string(maximum)
+        <> " characters.",
       )
-      |> html_response(500, _)
-    }
   }
 }
 
-/// Open downloads folder handler - opens the downloads directory in file manager
-pub fn open_folder(req: Request, ctx: Context) -> Response {
-  // Get the referer header to redirect back to the same page
-  let referer = request.get_header(req, "referer")
-  let redirect_to = case referer {
-    Ok(url) -> {
-      // Extract just the path from the full URL
-      case string.split(url, "://") {
-        [_, rest] ->
-          case string.split(rest, "/") {
-            [_, ..path_parts] -> "/" <> string.join(path_parts, "/")
-            _ -> "/"
-          }
-        _ -> "/"
-      }
-    }
-    Error(_) -> "/"
+fn form_bounded_int(
+  values: List(#(String, String)),
+  key: String,
+  label: String,
+  default: Int,
+  minimum: Int,
+  maximum: Int,
+) -> Result(Int, String) {
+  case get_form_string(values, key, int.to_string(default)) |> int.parse {
+    Ok(value) if value >= minimum && value <= maximum -> Ok(value)
+    _ ->
+      Error(
+        label
+        <> " must be a whole number from "
+        <> int.to_string(minimum)
+        <> " to "
+        <> int.to_string(maximum)
+        <> ".",
+      )
   }
+}
 
-  // Open the downloads folder
-  let _ = open_directory(ctx.output_directory)
+/// yt-dlp's common positive decimal sizes: bytes, K, M, G, T or P.
+fn validate_byte_quantity(
+  value: String,
+  label: String,
+  allow_empty: Bool,
+) -> Result(String, String) {
+  let lower = string.lowercase(value)
+  let number = case
+    list.any(["k", "m", "g", "t", "p"], fn(unit) {
+      string.ends_with(lower, unit)
+    })
+  {
+    True -> string.drop_end(lower, 1)
+    False -> lower
+  }
+  let valid_number = case string.split(number, ".") {
+    [integer] -> decimal_digits(integer)
+    [integer, fraction] -> decimal_digits(integer) && decimal_digits(fraction)
+    _ -> False
+  }
+  let positive =
+    string.to_graphemes(number)
+    |> list.any(fn(character) { string.contains("123456789", character) })
+  case
+    value == ""
+    && allow_empty
+    || string.length(value) <= 32
+    && valid_number
+    && positive
+  {
+    True -> Ok(value)
+    False ->
+      Error(
+        label
+        <> " must be a positive size such as 750M, 2G, or 1.5M."
+        <> case allow_empty {
+          True -> " Leave it empty for unlimited bandwidth."
+          False -> ""
+        },
+      )
+  }
+}
 
-  // Redirect back to referring page
-  redirect(to: redirect_to)
+fn decimal_digits(value: String) -> Bool {
+  value != ""
+  && list.all(string.to_graphemes(value), fn(character) {
+    string.contains("0123456789", character)
+  })
+}
+
+/// Open downloads folder handler - opens the downloads directory in file manager
+pub fn open_folder(_req: Request, ctx: Context) -> Response {
+  let directory = current_download_config(ctx).output_directory
+  case simplifile.is_directory(directory) {
+    Ok(True) ->
+      case open_directory(directory) {
+        Ok(_) -> redirect(to: "/download")
+        Error(_) ->
+          download_error(
+            ctx,
+            500,
+            templates.DownloadDraft("", "", True),
+            "The folder could not be opened on this computer. Open it in your file manager: "
+              <> directory,
+          )
+      }
+    _ ->
+      download_error(
+        ctx,
+        400,
+        templates.DownloadDraft("", "", True),
+        "The download directory does not exist or cannot be read: "
+          <> directory
+          <> ". Check Download settings, or create the directory before opening it.",
+      )
+  }
 }
 
 /// Open a directory in the file manager based on platform
 fn open_directory(directory: String) -> Result(Nil, Nil) {
+  case platform.is_windows() {
+    True ->
+      platform.windows_command(["open-directory", directory])
+      |> result.replace(Nil)
+      |> result.map_error(fn(_) { Nil })
+    False -> open_unix_directory(directory)
+  }
+}
+
+fn open_unix_directory(directory: String) -> Result(Nil, Nil) {
   // Detect platform using uname
   let platform_result =
     run_command("uname", ["-s"])
@@ -562,50 +799,100 @@ fn open_directory(directory: String) -> Result(Nil, Nil) {
       case string.contains(platform, "darwin") {
         True -> {
           // macOS: use 'open' to open directory in Finder
-          let _ = run_command("open", [directory])
-          Ok(Nil)
+          run_command("open", [directory]) |> result.replace(Nil)
         }
         False -> {
           // Linux: use xdg-open to open directory
-          let _ = run_command("xdg-open", [directory])
-          Ok(Nil)
+          run_command("xdg-open", [directory]) |> result.replace(Nil)
         }
       }
     }
     Error(_) -> {
       // Fallback to Linux behavior if platform detection fails
-      let _ = run_command("xdg-open", [directory])
-      Ok(Nil)
+      run_command("xdg-open", [directory]) |> result.replace(Nil)
     }
   }
 }
 
 /// Show file in folder handler - opens file manager with file selected
-pub fn show_in_folder(req: Request, _ctx: Context) -> Response {
+pub fn show_in_folder(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-
-  // Extract file path from form data
-  let file_path =
-    form_data.values
-    |> list.find(fn(pair) { pair.0 == "path" })
-    |> result.map(fn(pair) { pair.1 })
-
-  case file_path {
-    Ok(path) -> {
-      // Detect platform and open file manager
-      let _ = open_file_manager(path)
-      // Redirect back to history page
-      redirect(to: "/history")
-    }
-    Error(_) -> {
-      // If no path provided, just redirect back
-      redirect(to: "/history")
-    }
+  case list.key_find(form_data.values, "path") {
+    Error(_) ->
+      history_action_error(
+        ctx,
+        400,
+        "No file was selected. Return to the download below and choose Show in Folder again.",
+      )
+    Ok(path) ->
+      case simplifile.is_file(path) {
+        Ok(True) ->
+          case open_file_manager(path) {
+            Ok(_) -> redirect(to: "/history")
+            Error(_) ->
+              history_action_error(
+                ctx,
+                500,
+                "The containing folder could not be opened on this computer. Open your file manager and go to "
+                  <> platform.dirname(path)
+                  <> ". The download record is kept below.",
+              )
+          }
+        _ ->
+          history_action_error(
+            ctx,
+            404,
+            "This downloaded file no longer exists or cannot be accessed: "
+              <> path
+              <> ". Check whether it was moved or the drive is connected. Its history is kept below.",
+          )
+      }
   }
+}
+
+fn history_action_error(
+  ctx: Context,
+  status: Int,
+  message: String,
+) -> Response {
+  let jobs =
+    repo.list_jobs(ctx.db, None)
+    |> result.unwrap([])
+    |> list.filter(fn(job) {
+      case job.status {
+        Completed | Failed(_) -> True
+        _ -> False
+      }
+    })
+  templates.layout(
+    "History",
+    div([], [
+      p(
+        [class("form-feedback is-error"), attribute.attribute("role", "alert")],
+        [text(message)],
+      ),
+      p([], [
+        a([attribute.href("/history")], [text("Return to download history")]),
+      ]),
+      templates.history_page(
+        jobs,
+        "all",
+        current_download_config(ctx).output_directory,
+      ),
+    ]),
+  )
+  |> html_response(status, _)
 }
 
 /// Open file manager with the file selected based on platform
 fn open_file_manager(file_path: String) -> Result(Nil, Nil) {
+  case platform.is_windows() {
+    True -> open_directory(platform.dirname(file_path))
+    False -> open_unix_file_manager(file_path)
+  }
+}
+
+fn open_unix_file_manager(file_path: String) -> Result(Nil, Nil) {
   // Detect platform using uname
   let platform_result =
     run_command("uname", ["-s"])
@@ -616,48 +903,35 @@ fn open_file_manager(file_path: String) -> Result(Nil, Nil) {
       case string.contains(platform, "darwin") {
         True -> {
           // macOS: use 'open -R' to reveal file in Finder
-          let _ = run_command("open", ["-R", file_path])
-          Ok(Nil)
+          run_command("open", ["-R", file_path]) |> result.replace(Nil)
         }
         False -> {
           // Linux: use xdg-open on parent directory
           // Extract parent directory from file path
           let parent_dir = get_parent_directory(file_path)
-          let _ = run_command("xdg-open", [parent_dir])
-          Ok(Nil)
+          run_command("xdg-open", [parent_dir]) |> result.replace(Nil)
         }
       }
     }
     Error(_) -> {
       // Fallback to Linux behavior if platform detection fails
       let parent_dir = get_parent_directory(file_path)
-      let _ = run_command("xdg-open", [parent_dir])
-      Ok(Nil)
+      run_command("xdg-open", [parent_dir]) |> result.replace(Nil)
     }
   }
 }
 
 /// Run a shell command safely using the shell module
 fn run_command(cmd: String, args: List(String)) -> Result(String, Nil) {
-  case shell.run_simple(cmd, args) {
-    Ok(output) -> Ok(output)
-    Error(_) -> Error(Nil)
+  case shell.run_with_timeout(cmd, args, 5000) {
+    Ok(shell.ShellResult(exit_code: 0, stdout: output, ..)) -> Ok(output)
+    _ -> Error(Nil)
   }
 }
 
 /// Get parent directory from a file path
 pub fn get_parent_directory(path: String) -> String {
-  // Split path by / and remove last component
-  let parts = string.split(path, "/")
-  let parent_parts = case list.reverse(parts) {
-    [_last, ..rest] -> list.reverse(rest)
-    [] -> []
-  }
-
-  case parent_parts {
-    [] -> "."
-    _ -> string.join(parent_parts, "/")
-  }
+  platform.dirname(path)
 }
 
 /// About page content
@@ -711,15 +985,57 @@ fn about_content() -> Element(a) {
 /// Validate a video URL
 pub fn validate_video_url(url: String) -> Result(String, String) {
   let trimmed = string.trim(url)
-  case string.is_empty(trimmed) {
-    True -> Error("URL cannot be empty")
-    False ->
+  case trimmed {
+    "" -> Error("URL cannot be empty")
+    _ ->
       case
         string.starts_with(trimmed, "http://")
         || string.starts_with(trimmed, "https://")
       {
-        True -> Ok(trimmed)
         False -> Error("URL must start with http:// or https://")
+        True ->
+          case
+            string.length(trimmed) <= 2048
+            && !list.any([" ", "\t", "\r", "\n", "\u{0}"], fn(character) {
+              string.contains(trimmed, character)
+            })
+          {
+            False ->
+              Error(
+                "Use one complete URL of at most 2048 characters, without spaces or line breaks",
+              )
+            True ->
+              case uri.parse(trimmed) {
+                Ok(uri.Uri(host: Some(host), ..)) if host != "" -> {
+                  case
+                    list.contains(
+                      [
+                        "youtube.com",
+                        "www.youtube.com",
+                        "m.youtube.com",
+                        "music.youtube.com",
+                        "youtu.be",
+                      ],
+                      string.lowercase(host),
+                    )
+                  {
+                    False -> Ok(trimmed)
+                    True ->
+                      case channel_import.parse_subscription_file(trimmed) {
+                        Ok([_]) -> Ok(trimmed)
+                        _ ->
+                          Error(
+                            "Use a complete YouTube channel, playlist, or video URL",
+                          )
+                      }
+                  }
+                }
+                _ ->
+                  Error(
+                    "URL must include a valid website address after http:// or https://",
+                  )
+              }
+          }
       }
   }
 }
@@ -794,7 +1110,15 @@ fn get_timestamp() -> Int {
 // =============================================================================
 
 /// Subscriptions page handler - shows subscription settings and recent videos
-pub fn subscriptions(_req: Request, ctx: Context) -> Response {
+pub fn subscriptions(req: Request, ctx: Context) -> Response {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      render_jellyfin_setup(ctx, 200, setup_notice(req), None)
+    _ -> legacy_subscriptions(ctx)
+  }
+}
+
+fn legacy_subscriptions(ctx: Context) -> Response {
   let layout = ytdl_sub.layout_from_env()
   // Load subscription config
   let config = case subscription_repo.get_config(ctx.db) {
@@ -822,17 +1146,172 @@ pub fn subscriptions(_req: Request, ctx: Context) -> Response {
   |> html_response(200, _)
 }
 
+fn render_jellyfin_setup(
+  ctx: Context,
+  status_code: Int,
+  notice: Option(jellyfin_setup.Notice),
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  render_jellyfin_setup_with_upload(ctx, status_code, notice, draft, None)
+}
+
+fn render_jellyfin_setup_with_upload(
+  ctx: Context,
+  status_code: Int,
+  notice: Option(jellyfin_setup.Notice),
+  draft: Option(jellyfin_setup.Draft),
+  upload_error: Option(jellyfin_setup.UploadError),
+) -> Response {
+  let layout = ytdl_sub.layout_from_env()
+  let config =
+    subscription_repo.get_config(ctx.db)
+    |> result.unwrap(subscription_types.default_config())
+  let draft =
+    option.unwrap(draft, jellyfin_setup.Draft("", "", !config.enabled))
+  let state =
+    jellyfin_setup.State(
+      channels: channel_import.read_desired_channels(layout.channels_file),
+      notice: notice,
+      draft: draft,
+      scheduler_available: case ctx.subscription_manager {
+        Some(manager) -> process.subject_owner(manager) |> result.is_ok
+        None -> False
+      },
+      upload_error: upload_error,
+    )
+  templates.layout(
+    "Your library",
+    jellyfin_setup.page(
+      config,
+      get_subscription_status(ctx),
+      layout.library_dir,
+      subscription_settings.load(),
+      get_ytdlp_version(),
+      plex_library_url(),
+      subscription_progress.read_snapshots(layout.root),
+      subscription_repo.count_downloaded(ctx.db) |> result.unwrap(0),
+      state,
+    ),
+  )
+  |> html_response(status_code, _)
+}
+
+fn setup_notice(req: Request) -> Option(jellyfin_setup.Notice) {
+  let notice =
+    wisp.get_query(req)
+    |> list.key_find("notice")
+    |> result.unwrap("")
+  case notice {
+    "links-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "YouTube links saved · downloads enabled",
+        "Your pasted links are now in your saved subscriptions. Video Puller has been asked to check all saved channels; progress appears below.",
+      ))
+    "links-added" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "YouTube links saved",
+        "Your pasted links are now in your saved subscriptions. The automatic download schedule was left unchanged. Use Start automatic downloads below when you are ready.",
+      ))
+    "channel-added" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel saved",
+        "It is now in your saved subscriptions. You can add another channel below.",
+      ))
+    "channel-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel saved · downloads enabled",
+        "Video Puller has been asked to check your channels. Progress appears below when the check starts.",
+      ))
+    "already-following" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Attention,
+        "You already follow this channel",
+        "Your saved list is unchanged. Add a different channel, or check your downloads below.",
+      ))
+    "file-imported" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Subscriptions imported",
+        "New entries were added to your saved list. Existing subscriptions were kept and duplicate URLs were skipped.",
+      ))
+    "file-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Subscriptions imported · downloads enabled",
+        "Your existing subscriptions were kept. Video Puller has been asked to check your channels.",
+      ))
+    "nothing-new" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Attention,
+        "These subscriptions are already saved",
+        "The file was valid and contained no new channels. Your existing list is unchanged.",
+      ))
+    "downloads-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Automatic downloads enabled",
+        "A channel check has been requested. Completed videos will appear below.",
+      ))
+    "downloads-paused" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Automatic downloads paused",
+        "Future scheduled checks are paused. A check already in progress will finish; your saved channels and videos are kept.",
+      ))
+    "check-requested" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel check requested",
+        "Progress will appear below. If a check is already running, it continues without starting another one.",
+      ))
+    "settings-saved" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Settings saved",
+        "Your saved schedule and download preferences are now in use.",
+      ))
+    _ -> None
+  }
+}
+
+fn setup_error(
+  ctx: Context,
+  status_code: Int,
+  title: String,
+  message: String,
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  render_jellyfin_setup(
+    ctx,
+    status_code,
+    Some(jellyfin_setup.Notice(jellyfin_setup.Failure, title, message)),
+    draft,
+  )
+}
+
 /// Small live status fragment; it deliberately performs no library or metadata
 /// traversal and does not replace the independently loaded video grid.
 pub fn subscriptions_live(_req: Request, ctx: Context) -> Response {
   let layout = ytdl_sub.layout_from_env()
   let status = get_subscription_status(ctx)
-  templates.subscription_live_fragment(
-    status,
-    subscription_progress.read_snapshots(layout.root),
-    subscription_repo.count_downloaded(ctx.db)
-      |> result.unwrap(0),
-  )
+  let progress = subscription_progress.read_snapshots(layout.root)
+  let count = subscription_repo.count_downloaded(ctx.db) |> result.unwrap(0)
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      jellyfin_setup.live_fragment(
+        status,
+        progress,
+        count,
+        channel_import.read_desired_channels(layout.channels_file)
+          |> result.map(fn(channels) { channels != [] })
+          |> result.unwrap(False),
+      )
+    _ -> templates.subscription_live_fragment(status, progress, count)
+  }
   |> to_document_string
   |> html_response(200, _)
 }
@@ -892,8 +1371,18 @@ pub fn import_subscription_channels(req: Request, ctx: Context) -> Response {
 /// Add one URL to the pending desired channel list without replacing it.
 pub fn add_subscription_channel(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-  let url = form_value(form_data.values, "channel_url")
-  let supplied_label = form_value(form_data.values, "channel_label")
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> add_jellyfin_channel(form_data.values, ctx)
+    _ -> add_legacy_subscription_channel(form_data.values, ctx)
+  }
+}
+
+fn add_legacy_subscription_channel(
+  values: List(#(String, String)),
+  ctx: Context,
+) -> Response {
+  let url = form_value(values, "channel_url")
+  let supplied_label = form_value(values, "channel_label")
   case url {
     Error(_) ->
       channel_import_error("Enter a YouTube channel, playlist, or video URL.")
@@ -933,6 +1422,362 @@ pub fn add_subscription_channel(req: Request, ctx: Context) -> Response {
             "Enter one valid YouTube channel, playlist, or video URL.",
           )
       }
+  }
+}
+
+fn add_jellyfin_channel(
+  values: List(#(String, String)),
+  ctx: Context,
+) -> Response {
+  let draft =
+    jellyfin_setup.Draft(
+      form_value(values, "channel_url") |> result.unwrap(""),
+      form_value(values, "channel_label") |> result.unwrap(""),
+      get_form_bool(values, "start_downloads"),
+    )
+  case channel_from_form(draft.url, draft.label) {
+    Error(message) ->
+      setup_error(ctx, 400, "Check the channel details", message, Some(draft))
+    Ok(channel) ->
+      save_added_channels(
+        ctx,
+        [channel],
+        draft.start_downloads,
+        False,
+        Some(draft),
+      )
+  }
+}
+
+/// A single-channel form cannot inject extra rows into the existing text format.
+pub fn channel_from_form(
+  raw_url: String,
+  raw_label: String,
+) -> Result(ytdl_sub.Channel, String) {
+  let url = string.trim(raw_url)
+  let label = string.trim(raw_label)
+  case
+    url == ""
+    || string.length(url) > 2048
+    || string.contains(url, "\n")
+    || string.contains(url, "\r")
+  {
+    True -> Error("Enter one complete YouTube channel, playlist, or video URL.")
+    False ->
+      case
+        string.length(label) > 120
+        || list.any(["\n", "\r", "="], fn(character) {
+          string.contains(label, character)
+        })
+      {
+        True ->
+          Error(
+            "Use a display name of up to 120 characters, without line breaks or =.",
+          )
+        False ->
+          case channel_import.parse_subscription_file(url) {
+            Ok([parsed]) ->
+              Ok(ytdl_sub.Channel(
+                case label {
+                  "" -> parsed.label
+                  _ -> Some(label)
+                },
+                parsed.url,
+              ))
+            _ ->
+              Error(
+                "Use a public YouTube link such as https://www.youtube.com/@channel.",
+              )
+          }
+      }
+  }
+}
+
+/// Download a real text file without adding the commented examples as channels.
+pub fn subscription_file_template(_req: Request, _ctx: Context) -> Response {
+  text_file_response(channel_import.subscription_file_template())
+}
+
+/// Export the actual desired list, falling back to the active list on older installs.
+pub fn export_subscription_channels(_req: Request, _ctx: Context) -> Response {
+  case
+    channel_import.read_desired_channels(
+      ytdl_sub.layout_from_env().channels_file,
+    )
+  {
+    Ok(channels) ->
+      text_file_response(
+        "# Your saved YouTube subscriptions\n# Importing this file adds channels; it never removes existing ones.\n\n"
+        <> channel_import.render_channels(channels),
+      )
+    Error(message) ->
+      templates.layout(
+        "Export subscriptions",
+        templates.error_page(
+          500,
+          "Cannot export saved subscriptions: " <> message,
+        ),
+      )
+      |> html_response(500, _)
+  }
+}
+
+fn text_file_response(content: String) -> Response {
+  wisp.response(200)
+  |> wisp.set_header("content-type", "text/plain; charset=utf-8")
+  |> wisp.set_header("x-content-type-options", "nosniff")
+  |> wisp.set_header("cache-control", "no-store")
+  |> wisp.file_download_from_memory(
+    "subscriptions.txt",
+    bytes_tree.from_string(content),
+  )
+}
+
+/// TXT imports use the existing additive desired-state update, never replacement.
+pub fn upload_subscription_channels(req: Request, ctx: Context) -> Response {
+  let req =
+    req
+    |> wisp.set_max_files_size(channel_import.subscription_file_max_bytes)
+    |> wisp.set_max_body_size(8192)
+  let response =
+    wisp.require_form(req, fn(form_data) {
+      let start_downloads = get_form_bool(form_data.values, "start_downloads")
+      case form_data.files {
+        [#("subscription_file", file)] ->
+          case read_subscription_upload(file) {
+            Ok(channels) ->
+              save_added_channels(ctx, channels, start_downloads, True, None)
+            Error(message) ->
+              setup_upload_error(
+                ctx,
+                400,
+                "The file was not imported",
+                message,
+                Some(start_downloads),
+              )
+          }
+        _ ->
+          setup_upload_error(
+            ctx,
+            400,
+            "Choose a subscriptions file",
+            "Choose one .txt file containing your YouTube links, then import it again.",
+            Some(start_downloads),
+          )
+      }
+    })
+  case response.status {
+    413 ->
+      setup_upload_error(
+        ctx,
+        413,
+        "The file is too large",
+        "Use a subscriptions.txt file smaller than 256 KiB. No channels were imported.",
+        None,
+      )
+    415 ->
+      setup_upload_error(
+        ctx,
+        415,
+        "Choose a subscriptions file",
+        "Use the file picker to upload a UTF-8 .txt file.",
+        None,
+      )
+    _ -> response
+  }
+}
+
+fn setup_upload_error(
+  ctx: Context,
+  status_code: Int,
+  title: String,
+  message: String,
+  start_downloads: Option(Bool),
+) -> Response {
+  render_jellyfin_setup_with_upload(
+    ctx,
+    status_code,
+    Some(jellyfin_setup.Notice(jellyfin_setup.Failure, title, message)),
+    None,
+    Some(jellyfin_setup.UploadError(message, start_downloads)),
+  )
+}
+
+fn read_subscription_upload(
+  file: wisp.UploadedFile,
+) -> Result(List(ytdl_sub.Channel), String) {
+  case string.ends_with(string.lowercase(file.file_name), ".txt") {
+    False ->
+      Error(
+        "Choose a .txt file. In Notepad, save your YouTube links as subscriptions.txt using UTF-8 encoding.",
+      )
+    True -> {
+      use bytes <- result.try(
+        simplifile.read_bits(file.path)
+        |> result.map_error(fn(_) {
+          "The uploaded file could not be read. Choose it again and retry."
+        }),
+      )
+      use content <- result.try(
+        bit_array.to_string(bytes)
+        |> result.map_error(fn(_) {
+          "Save this text file with UTF-8 encoding in Notepad, then import it again. No channels were imported."
+        }),
+      )
+      channel_import.parse_subscription_file(content)
+    }
+  }
+}
+
+type ChannelSaveError {
+  ChannelsNotSaved(String)
+  ChannelsSavedButPaused(String)
+}
+
+/// Shared by onboarding and the Download forms: one saved list and scheduler.
+fn persist_added_channels(
+  ctx: Context,
+  channels: List(ytdl_sub.Channel),
+  start_downloads: Bool,
+) -> Result(Int, ChannelSaveError) {
+  use summary <- result.try(
+    channel_import.add_desired_channels(
+      channels,
+      ytdl_sub.layout_from_env().channels_file,
+    )
+    |> result.map_error(ChannelsNotSaved),
+  )
+  use _ <- result.try(case start_downloads {
+    True ->
+      set_automatic_downloads(ctx, True)
+      |> result.map_error(ChannelsSavedButPaused)
+    False -> Ok(Nil)
+  })
+  case summary.added > 0, start_downloads, ctx.subscription_manager {
+    True, _, _ -> reload_subscription_channels(ctx)
+    False, True, Some(manager) ->
+      process.send(manager, subscription_manager.Poll)
+    _, _, _ -> Nil
+  }
+  Ok(summary.added)
+}
+
+fn save_added_channels(
+  ctx: Context,
+  channels: List(ytdl_sub.Channel),
+  start_downloads: Bool,
+  from_file: Bool,
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  case persist_added_channels(ctx, channels, start_downloads) {
+    Error(ChannelsNotSaved(message)) ->
+      setup_error(
+        ctx,
+        500,
+        "Your subscriptions could not be saved",
+        message,
+        draft,
+      )
+    Error(ChannelsSavedButPaused(message)) ->
+      setup_error(
+        ctx,
+        503,
+        "Subscriptions saved; downloads could not start",
+        message
+          <> " Your subscriptions are saved. You can use Start automatic downloads after restarting the app.",
+        None,
+      )
+    Ok(added) -> {
+      let notice = case from_file, start_downloads, added > 0 {
+        True, True, _ -> "file-started"
+        True, False, True -> "file-imported"
+        True, False, False -> "nothing-new"
+        False, True, _ -> "channel-started"
+        False, False, True -> "channel-added"
+        False, False, False -> "already-following"
+      }
+      redirect("/subscriptions?notice=" <> notice)
+    }
+  }
+}
+
+fn set_automatic_downloads(ctx: Context, enabled: Bool) -> Result(Nil, String) {
+  use manager <- result.try(case ctx.subscription_manager {
+    Some(manager) ->
+      case process.subject_owner(manager) {
+        Ok(_) -> Ok(manager)
+        Error(_) ->
+          Error(
+            "The downloader is not running. Restart Video Puller and try again.",
+          )
+      }
+    None ->
+      Error(
+        "The downloader is not running. Restart Video Puller and try again.",
+      )
+  })
+  use current <- result.try(
+    subscription_repo.get_config(ctx.db)
+    |> result.map_error(fn(_) {
+      "The download schedule could not be read. Try again."
+    }),
+  )
+  let config =
+    subscription_types.SubscriptionConfig(..current, enabled: enabled)
+  use _ <- result.try(
+    subscription_repo.update_config(ctx.db, config, get_timestamp())
+    |> result.map_error(fn(_) {
+      "The download schedule could not be saved. Try again."
+    }),
+  )
+  process.send(manager, subscription_manager.UpdateConfig(config))
+  Ok(Nil)
+}
+
+/// Enable the existing scheduler without resetting its saved interval or scope.
+pub fn start_subscription_downloads(_req: Request, ctx: Context) -> Response {
+  case
+    channel_import.read_desired_channels(
+      ytdl_sub.layout_from_env().channels_file,
+    )
+  {
+    Error(message) ->
+      setup_error(ctx, 400, "Check your saved channels", message, None)
+    Ok([]) ->
+      setup_error(
+        ctx,
+        400,
+        "Add a channel first",
+        "Paste a YouTube link or import your subscriptions.txt file above, then start downloads.",
+        None,
+      )
+    Ok(_) ->
+      case set_automatic_downloads(ctx, True) {
+        Error(message) ->
+          setup_error(ctx, 503, "Downloads could not start", message, None)
+        Ok(_) -> {
+          case ctx.subscription_manager {
+            Some(manager) -> process.send(manager, subscription_manager.Poll)
+            None -> Nil
+          }
+          redirect("/subscriptions?notice=downloads-started")
+        }
+      }
+  }
+}
+
+/// Pausing scheduling leaves an active check to finish and preserves all files.
+pub fn pause_subscription_downloads(_req: Request, ctx: Context) -> Response {
+  case set_automatic_downloads(ctx, False) {
+    Error(message) ->
+      setup_error(
+        ctx,
+        503,
+        "Automatic checks could not be paused",
+        message,
+        None,
+      )
+    Ok(_) -> redirect("/subscriptions?notice=downloads-paused")
   }
 }
 
@@ -1001,33 +1846,89 @@ fn prefer_option(current: Option(a), fallback: Option(a)) -> Option(a) {
 /// Update subscription settings from form submission
 pub fn update_subscription_config(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-
-  // Parse form values
-  let enabled = get_form_bool(form_data.values, "enabled")
-  let poll_interval =
-    get_form_int(form_data.values, "poll_interval_minutes", 360)
   let current_settings = subscription_settings.load()
-  let days = get_form_int(form_data.values, "days", current_settings.days)
-  let workers =
-    get_form_int(form_data.values, "workers", current_settings.workers)
-  let skip_restricted = get_form_bool(form_data.values, "skip_restricted")
-
-  // Get existing config to preserve last_poll_at
   let existing = case subscription_repo.get_config(ctx.db) {
     Ok(c) -> c
     Error(_) -> subscription_types.default_config()
   }
+  let fields = {
+    use interval <- result.try(form_bounded_int(
+      form_data.values,
+      "poll_interval_minutes",
+      "Check interval",
+      existing.poll_interval_minutes,
+      1,
+      10_080,
+    ))
+    use workers <- result.try(form_bounded_int(
+      form_data.values,
+      "workers",
+      "Parallel channels",
+      current_settings.workers,
+      1,
+      16,
+    ))
+    use days <- result.try(form_bounded_int(
+      form_data.values,
+      "days",
+      "Download window",
+      current_settings.days,
+      0,
+      365,
+    ))
+    Ok(#(interval, workers, days))
+  }
+  case fields {
+    Error(message) ->
+      case media_server.from_env() {
+        Ok(media_server.Jellyfin) ->
+          setup_error(
+            ctx,
+            400,
+            "Check your download settings",
+            message <> " Your saved schedule and preferences have not changed.",
+            None,
+          )
+        _ ->
+          templates.layout("Settings", templates.error_page(400, message))
+          |> html_response(400, _)
+      }
+    Ok(#(interval, workers, days)) ->
+      save_subscription_config(
+        ctx,
+        form_data.values,
+        existing,
+        interval,
+        workers,
+        days,
+      )
+  }
+}
 
+fn save_subscription_config(
+  ctx: Context,
+  values: List(#(String, String)),
+  existing: subscription_types.SubscriptionConfig,
+  poll_interval: Int,
+  workers: Int,
+  days: Int,
+) -> Response {
   let new_config =
     subscription_types.SubscriptionConfig(
-      enabled: enabled,
+      enabled: get_form_bool(values, "enabled"),
       poll_interval_minutes: poll_interval,
       last_poll_at: existing.last_poll_at,
     )
 
   // Save config
   let timestamp = get_timestamp()
-  case subscription_settings.save(workers, days, skip_restricted) {
+  case
+    subscription_settings.save(
+      workers,
+      days,
+      get_form_bool(values, "skip_restricted"),
+    )
+  {
     Error(err) -> {
       io.println("Failed to update subscription runtime settings: " <> err)
       templates.layout(
@@ -1051,7 +1952,10 @@ pub fn update_subscription_config(req: Request, ctx: Context) -> Response {
           }
 
           io.println("Subscription config updated")
-          redirect(to: "/subscriptions")
+          redirect(to: case media_server.from_env() {
+            Ok(media_server.Jellyfin) -> "/subscriptions?notice=settings-saved"
+            _ -> "/subscriptions"
+          })
         }
         Error(err) -> {
           io.println(
@@ -1081,6 +1985,15 @@ fn get_ytdlp_version() -> String {
 }
 
 fn plex_library_url() -> Option(String) {
+  case media_server.from_env() {
+    Ok(media_server.Plex) -> configured_plex_library_url()
+    Ok(media_server.Jellyfin) ->
+      jellyfin.web_url(envoy.get("JELLYFIN_URL") |> result.unwrap(""))
+    Error(_) -> None
+  }
+}
+
+fn configured_plex_library_url() -> Option(String) {
   case envoy.get("PLEX_URL") {
     Ok(base_url) ->
       plex_library_url_for(
@@ -1140,6 +2053,60 @@ fn trim_trailing_slash(path: String) -> String {
 
 /// Trigger a manual subscription poll
 pub fn poll_subscriptions(_req: Request, ctx: Context) -> Response {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> poll_jellyfin_subscriptions(ctx)
+    _ -> poll_legacy_subscriptions(ctx)
+  }
+}
+
+fn poll_jellyfin_subscriptions(ctx: Context) -> Response {
+  case subscription_repo.get_config(ctx.db) {
+    Ok(config) if !config.enabled ->
+      setup_error(
+        ctx,
+        400,
+        "Automatic downloads are paused",
+        "Use Start automatic downloads to enable your saved schedule and check your channels.",
+        None,
+      )
+    Error(_) ->
+      setup_error(
+        ctx,
+        503,
+        "The download schedule could not be read",
+        "Try again in a moment. Your saved channels have not changed.",
+        None,
+      )
+    Ok(_) ->
+      case ctx.subscription_manager {
+        Some(manager) ->
+          case process.subject_owner(manager) {
+            Ok(_) -> {
+              process.send(manager, subscription_manager.Poll)
+              redirect("/subscriptions?notice=check-requested")
+            }
+            Error(_) ->
+              setup_error(
+                ctx,
+                503,
+                "The downloader is not running",
+                "Restart Video Puller, then try again.",
+                None,
+              )
+          }
+        None ->
+          setup_error(
+            ctx,
+            503,
+            "The downloader is not running",
+            "Restart Video Puller, then try again.",
+            None,
+          )
+      }
+  }
+}
+
+fn poll_legacy_subscriptions(ctx: Context) -> Response {
   case ctx.subscription_manager {
     Some(manager) -> {
       process.send(manager, subscription_manager.Poll)
@@ -1193,22 +2160,6 @@ fn get_form_bool(values: List(#(String, String)), key: String) -> Bool {
         _ -> False
       }
     Error(_) -> False
-  }
-}
-
-/// Get integer value from form data with default
-fn get_form_int(
-  values: List(#(String, String)),
-  key: String,
-  default: Int,
-) -> Int {
-  case list.find(values, fn(pair) { pair.0 == key }) {
-    Ok(#(_, value)) ->
-      case int.parse(value) {
-        Ok(n) -> n
-        Error(_) -> default
-      }
-    Error(_) -> default
   }
 }
 

@@ -28,6 +28,24 @@ pub fn managed_folders_retire_then_repeat_idempotently_test() {
   clean(root)
 }
 
+pub fn relocated_library_retires_and_restores_on_media_volume_test() {
+  let root = "/tmp/test_channel_reconciler_media_volume"
+  clean(root)
+  make_managed_show(root, "Keep Archive", "completed-media")
+  simplifile.rename(root <> "/library", root <> "/YouTube") |> should.be_ok()
+  channel_reconciler.reconcile_library_folders(root <> "/YouTube/", ["Other"])
+  |> should.be_ok()
+  read(root <> "/retired-library/Keep Archive/episode.mp4")
+  |> should.equal("completed-media")
+  channel_reconciler.reconcile_library_folders(root <> "/YouTube", [
+    "Keep Archive",
+  ])
+  |> should.be_ok()
+  read(root <> "/YouTube/Keep Archive/episode.mp4")
+  |> should.equal("completed-media")
+  clean(root)
+}
+
 pub fn readded_folder_restores_archive_and_video_unchanged_test() {
   let root = "/tmp/test_channel_reconciler_restore"
   clean(root)

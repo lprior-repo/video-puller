@@ -33,12 +33,36 @@ remember_many(DataRoot, VideoIds) ->
 %% Repeated remembers must retry syncing, not treat a visible ID as durability.
 %% Also sync directory entries, including first creation of the ledger folder.
 durable_append(Path, Append) ->
-    case Append() of
-        ok -> sync_ledger(Path);
+    case prepare_ledger(Path) of
+        ok -> case Append() of
+            ok -> sync_ledger(Path);
+            Error -> Error
+        end;
         Error -> Error
     end.
 
+%% Use an explicit write-through handle on Windows before a first append.
+%% Windows has no unprivileged POSIX directory-fsync equivalent. Every ledger
+%% update is flushed before deletion, and failed flushes always block cleanup.
+prepare_ledger(Path) ->
+    case video_puller_platform_ffi:is_windows() of
+        false -> ok;
+        true -> case video_puller_platform_ffi:windows_command([<<"prepare-ledger">>, unicode:characters_to_binary(Path)]) of
+            {ok, _} -> ok;
+            {error, _} = Error -> Error
+        end
+    end.
+
 sync_ledger(Path) ->
+    case video_puller_platform_ffi:is_windows() of
+        true -> case video_puller_platform_ffi:sync_file(Path) of
+            ok -> ok;
+            {error, Why} -> {error, format_error(Why)}
+        end;
+        false -> sync_unix_ledger(Path)
+    end.
+
+sync_unix_ledger(Path) ->
     case file:open(Path, [append, raw, binary]) of
         {ok, File} ->
             Sync = file:sync(File),

@@ -40,13 +40,11 @@ preserve_launch_setting() {
     fi
   fi
 }
-for setting_name in YOUTUBE_COOKIE_FILE YOUTUBE_SESSION_BROWSER YOUTUBE_SESSION_PYTHON YOUTUBE_SESSION_HELPER SUBSCRIPTION_BACKFILL; do
+for setting_name in YOUTUBE_COOKIE_FILE YOUTUBE_SESSION_BROWSER SUBSCRIPTION_BACKFILL; do
   preserve_launch_setting "$setting_name"
 done
 YOUTUBE_COOKIE_FILE="${YOUTUBE_COOKIE_FILE:-}"
 YOUTUBE_SESSION_BROWSER="${YOUTUBE_SESSION_BROWSER:-}"
-YOUTUBE_SESSION_PYTHON="${YOUTUBE_SESSION_PYTHON:-}"
-YOUTUBE_SESSION_HELPER="${YOUTUBE_SESSION_HELPER:-$INSTALL_DIR/bin/export-youtube-session.py}"
 SUBSCRIPTION_BACKFILL="${SUBSCRIPTION_BACKFILL:-true}"
 CHANNEL_TIMEOUT_MINUTES="${CHANNEL_TIMEOUT_MINUTES:-10}"
 REPO_URL="https://github.com/lprior-repo/video-puller.git"
@@ -68,8 +66,8 @@ xml_escape() {
   printf '%s' "$value"
 }
 
-if [[ -n "$YOUTUBE_SESSION_BROWSER" && ( -z "$YOUTUBE_COOKIE_FILE" || -z "$YOUTUBE_SESSION_PYTHON" ) ]]; then
-  error "Automatic session refresh requires YOUTUBE_COOKIE_FILE and YOUTUBE_SESSION_PYTHON (the ytdl-sub Python interpreter)"
+if [[ -n "$YOUTUBE_SESSION_BROWSER" && -z "$YOUTUBE_COOKIE_FILE" ]]; then
+  error "Automatic session refresh requires YOUTUBE_COOKIE_FILE"
 fi
 
 if [[ "$(uname -s)" != "Darwin" && "${ALLOW_NON_MAC:-0}" != "1" ]]; then
@@ -151,10 +149,6 @@ fi
 [[ -d "$INSTALL_DIR/build/erlang-shipment" ]] ||
   error "No release at $INSTALL_DIR/build/erlang-shipment"
 
-mkdir -p "$INSTALL_DIR/bin"
-install -m 700 "$SOURCE_DIR/deploy/macos/export_youtube_session.py" \
-  "$INSTALL_DIR/bin/export-youtube-session.py"
-
 LIBRARY_DIR="$DATA_DIR/library"
 info "Preparing data directory $DATA_DIR"
 mkdir -p "$DATA_DIR/logs" "$DATA_DIR/tmp" "$LIBRARY_DIR"
@@ -210,10 +204,6 @@ cat > "$TEMP_PLIST" <<PLIST
     <string>$(xml_escape "$YOUTUBE_COOKIE_FILE")</string>
     <key>YOUTUBE_SESSION_BROWSER</key>
     <string>$(xml_escape "$YOUTUBE_SESSION_BROWSER")</string>
-    <key>YOUTUBE_SESSION_PYTHON</key>
-    <string>$(xml_escape "$YOUTUBE_SESSION_PYTHON")</string>
-    <key>YOUTUBE_SESSION_HELPER</key>
-    <string>$(xml_escape "$YOUTUBE_SESSION_HELPER")</string>
     <key>SUBSCRIPTION_BACKFILL</key>
     <string>$(xml_escape "$SUBSCRIPTION_BACKFILL")</string>
     <key>CHANNEL_TIMEOUT_MINUTES</key>

@@ -15,6 +15,7 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import infra/db.{type Db}
+import infra/platform
 import infra/plex
 import infra/subscription_repo
 import simplifile
@@ -24,9 +25,10 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
   plex_scan_exclusion.configure(layout.root)
   use _ <- result.try(channel_import.sync_desired(layout.channels_file))
   use channels <- result.try(ytdl_sub.read_channels(layout.channels_file))
-  // No retirement is allowed without a valid nonempty desired set.
+  // A fresh installation starts empty. It may serve the setup UI, but never
+  // retire media or delete records without a valid nonempty desired set.
   case channels {
-    [] -> Error("refusing to reconcile an empty channel list")
+    [] -> Ok(Nil)
     _ -> {
       let labels =
         ytdl_sub.managed_labels(
@@ -34,7 +36,7 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
           layout.channel_ids_file,
           layout.library_dir,
         )
-      use _ <- result.try(reconcile_folders(layout.root, labels))
+      use _ <- result.try(reconcile_library_folders(layout.library_dir, labels))
       // Seed durable IDs before any watched or age cleanup removes metadata.
       use _ <- result.try(download_history.refresh(layout.root))
       use _ <- result.try(
@@ -114,11 +116,19 @@ pub fn reconcile_folders(
   data_root: String,
   desired_labels: List(String),
 ) -> Result(Nil, String) {
+  reconcile_library_folders(data_root <> "/library", desired_labels)
+}
+
+/// Retired shows stay next to the media library so moves remain on one disk.
+pub fn reconcile_library_folders(
+  library: String,
+  desired_labels: List(String),
+) -> Result(Nil, String) {
+  let library = platform.absolute_path(library)
   case desired_labels {
     [] -> Error("refusing to reconcile an empty channel list")
     _ -> {
-      let library = data_root <> "/library"
-      let retired = data_root <> "/retired-library"
+      let retired = platform.join(platform.dirname(library), "retired-library")
       use _ <- result.try(
         simplifile.create_directory_all(retired)
         |> result.map_error(fn(_) { "cannot create retired library" }),
