@@ -16,8 +16,8 @@ try {
 } catch { throw 'Video Puller is already running for this state directory. Stop it before starting another instance.' }
 try {
     # Never inherit account/session access or Erlang injection options from a developer shell.
-    foreach ($name in @('YOUTUBE_COOKIE_FILE', 'YOUTUBE_SESSION_BROWSER', 'YOUTUBE_SESSION_PYTHON',
-        'YOUTUBE_SESSION_HELPER', 'PLEX_TOKEN', 'PLEX_URL', 'PLEX_SERVER_URL', 'STORAGE_VOLUME',
+    foreach ($name in @('YOUTUBE_COOKIE_FILE', 'YOUTUBE_SESSION_BROWSER',
+        'PLEX_TOKEN', 'PLEX_URL', 'PLEX_SERVER_URL', 'STORAGE_VOLUME',
         'STORAGE_VOLUME_UUID', 'ERL_FLAGS', 'ERL_AFLAGS', 'ERL_ZFLAGS', 'ERL_LIBS', 'ERL_ROOTDIR',
         'JELLYFIN_API_KEY', 'JELLYFIN_API_KEY_FILE', 'JELLYFIN_LIBRARY_ID', 'JELLYFIN_USER_ID', 'JELLYFIN_URL',
         'JELLYFIN_DELETE_WATCHED', 'ALLOWED_HOSTS')) {

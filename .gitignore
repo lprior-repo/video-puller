@@ -16,8 +16,7 @@ erl_crash.dump
 # Dependencies
 /deps
 /_build
-__pycache__/
-*.py[cod]
+node_modules/
 
 # Environment
 .env

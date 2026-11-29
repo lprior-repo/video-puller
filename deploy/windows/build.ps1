@@ -1,8 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = '',
-    [string]$DownloadCache = (Join-Path $env:LOCALAPPDATA 'VideoPullerBuildCache'),
-    [switch]$SkipArchive
+    [string]$DownloadCache = (Join-Path $env:LOCALAPPDATA 'VideoPullerBuildCache')
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 Assert-VpWindows
@@ -186,14 +185,6 @@ try {
     })
     Write-BuildPhase ("Verifying integrity manifest ({0} files)" -f $files.Count)
     Test-VpPackage $packagePath | Out-Null
-    if (-not $SkipArchive) {
-        $zip = Join-Path $OutputDirectory ($releaseId + '-windows-x64.zip')
-        Write-BuildPhase 'Compressing package ZIP'
-        [IO.Compression.ZipFile]::CreateFromDirectory($packagePath, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
-        Write-BuildPhase ("Hashing package ZIP ({0:n1} MiB)" -f ((Get-Item -LiteralPath $zip).Length / 1MB))
-        $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        [IO.File]::WriteAllText("$zip.sha256", "$hash  $([IO.Path]::GetFileName($zip))`n", [Text.UTF8Encoding]::new($false))
-    }
     Write-BuildPhase "Built package: $packagePath"
 } finally {
     if (Test-Path -LiteralPath $work) {

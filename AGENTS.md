@@ -6,6 +6,13 @@ This document contains instructions for AI coding agents working on this Gleam p
 
 See `.claude/CLAUDE.md` for detailed Gleam development guidelines, code style, and workflow instructions.
 
+Write application logic, deployment decisions, fixtures, and test scenarios in
+Gleam. Do not add first-party Python or a Python test runner. Keep native bindings
+limited to platform operations that Gleam cannot perform directly; assertions
+and orchestration belong in Gleam. Reuse existing helpers and delete superseded
+implementations when replacing them. Run `just ci` before committing, and require
+the Windows acceptance workflow before publishing an installer.
+
 ## Subscription Engine (ytdl-sub, Takeout, Plex)
 
 Subscriptions are pulled by `ytdl-sub` from public channel URLs and use anonymous
@@ -90,7 +97,7 @@ Failed activation restores the previous code,
 database and settings. Do not use fresh-install defaults or overwrite the live
 shipment while it is running.
 
-`deploy/macos/auto_redeploy.py --install` explicitly opts into the separate
+`gleam run -m macos_updater_cli -- --install` explicitly opts into the separate
 five-minute `local.video-puller.updater` LaunchAgent. It waits for active polls
 and deploys only CI-approved main commits through a dedicated local checkout.
 Keep credentials local. One-worker polls renew the authorized browser export

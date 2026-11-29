@@ -306,7 +306,7 @@ The result is under `dist\windows`. The build:
    desktop app, process and filesystem helpers with the inbox .NET Framework compiler.
 4. Downloads the exact Windows OTP, ytdl-sub, yt-dlp, Deno and FFmpeg artifacts in
    `deploy/windows/dependencies.lock.json`, and verifies every SHA-256.
-5. Produces the portable payload and a per-file integrity manifest, then builds
+5. Produces the installer payload and a per-file integrity manifest, then builds
    the Setup executable with the pinned Inno Setup compiler and bundled official
    Jellyfin installer. The Setup executable receives a separate SHA-256 file.
 
@@ -315,6 +315,12 @@ The binaries keep their upstream licenses; this personal packaging path does
 not relicense bundled components for redistribution.
 
 ## What the Windows workflow verifies
+
+All test scenarios, fixtures, assertions, and release-publishing logic are written
+in Gleam. Small native adapters expose Windows controls, process handles and
+browser operations; they contain no test scenarios. The workflow uses the same
+Gleam toolchain as the application and does not install a Python test runtime.
+There is one downloadable installation path: `VideoPuller-Setup.exe`.
 
 The CI job runs on `windows-2022` with an x64 toolchain. It builds the Windows
 SQLite NIF, helpers and shipped runtime, installs the resulting payload into
