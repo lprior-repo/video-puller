@@ -4,6 +4,7 @@ Runs the shipped OTP/SQLite/application after installation into paths with space
 and Unicode, exercises settings persistence through the HTTP API, checks loopback
 binding and locked startup, and proves uninstall preserves the archive and state.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -138,7 +139,7 @@ class WindowsPackageRuntimeTest(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(snapshots, "The real application's native state snapshot was not published")
         for snapshot in snapshots:
-            with sqlite3.connect(snapshot) as connection:
+            with closing(sqlite3.connect(snapshot)) as connection:
                 self.assertEqual(connection.execute("PRAGMA quick_check").fetchone(), ("ok",))
                 self.assertGreater(connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 0)
         # A duplicate launcher and an in-place update must fail without disturbing the first process.
@@ -158,14 +159,14 @@ class WindowsPackageRuntimeTest(unittest.TestCase):
             self.assertEqual(response.status, 200)
         self.stop()
         database = self.state / "video_eater.db"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             self.assertEqual(connection.execute("PRAGMA quick_check").fetchone(), ("ok",))
             self.assertEqual(connection.execute("SELECT poll_interval_minutes FROM subscription_config WHERE id=1").fetchone(), (73,))
             migrations = connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0]
             self.assertGreater(migrations, 0)
         self.start()
         self.stop()
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             self.assertEqual(connection.execute("SELECT poll_interval_minutes FROM subscription_config WHERE id=1").fetchone(), (73,))
             self.assertEqual(connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], migrations)
         # Empty-channel startup must neither retire nor delete pre-existing library media.

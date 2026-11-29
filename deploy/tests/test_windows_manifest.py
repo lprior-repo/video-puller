@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from urllib.parse import urlparse
 
@@ -51,6 +52,24 @@ class WindowsBuildInputsTest(unittest.TestCase):
         result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", command],
                                 env=env, text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_json_writer_updates_existing_installation_record(self):
+        powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not powershell:
+            self.skipTest("PowerShell is not installed; the Windows CI job runs this gate")
+        with tempfile.TemporaryDirectory(prefix="vp json replacement ") as directory:
+            path = Path(directory) / "record Qu\u00e9bec.json"
+            command = r"""
+            . $env:VP_COMMON_SCRIPT
+            Write-VpJson $env:VP_JSON_TEST_PATH @{value = 'first'}
+            Write-VpJson $env:VP_JSON_TEST_PATH @{value = 'second'}
+            """
+            env = dict(os.environ, VP_COMMON_SCRIPT=str(WINDOWS / "common.ps1"), VP_JSON_TEST_PATH=str(path))
+            result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                    env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"value": "second"})
+            self.assertEqual(list(Path(directory).iterdir()), [path])
 
 
 if __name__ == "__main__":

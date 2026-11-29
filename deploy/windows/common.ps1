@@ -23,7 +23,9 @@ function Write-VpJson([string]$Path, $Value) {
     try {
         [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
         if (Test-Path -LiteralPath $Path) {
-            [IO.File]::Replace($temporary, $Path, $null)
+            # PowerShell coerces $null to an empty string for this CLR overload.
+            # NullString preserves a real null backup path for atomic replacement.
+            [IO.File]::Replace($temporary, $Path, [System.Management.Automation.Language.NullString]::Value)
         } else {
             [IO.File]::Move($temporary, $Path)
         }
