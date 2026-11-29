@@ -113,13 +113,31 @@ class WindowsDesktopTests(unittest.TestCase):
         log = self.state / "logs/desktop.log"
         return log.read_text(encoding="utf-8", errors="replace")[-16000:] if log.exists() else "No desktop log was written."
 
-    def wait_for(self, predicate, description, timeout=30):
+    def capture_owned_windows(self, capture_name):
+        observed = window_ui.windows(window_ui.descendants({self.process.pid}))
+        details = []
+        for index, window in enumerate(observed):
+            item = {"window": vars(window), "controls": [vars(child) for child in window_ui.children(window)]}
+            # Each PrintWindow already has a ten-second process deadline. Limit
+            # failure captures to four of this test's visible owned windows.
+            if index < 4:
+                try:
+                    window_ui.capture_window(window, self.capture / (capture_name + "-%d.png" % index))
+                except Exception as error:
+                    item["capture_error"] = str(error)
+            details.append(item)
+        text = json.dumps(details, ensure_ascii=True, indent=2)
+        (self.capture / (capture_name + ".json")).write_text(text, encoding="utf-8")
+        return text
+
+    def wait_for(self, predicate, description, timeout=30, capture_name=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate():
                 return
             time.sleep(0.1)
-        self.fail(description + "\n" + self.diagnostics())
+        windows = self.capture_owned_windows(capture_name) if capture_name is not None else ""
+        self.fail(description + "\n" + windows + "\n" + self.diagnostics())
 
     def launch(self, suffix=""):
         if suffix:
@@ -206,11 +224,14 @@ class WindowsDesktopTests(unittest.TestCase):
         self.assertEqual(len(editors), 1, repr(window_ui.children(notepad)))
         self.wait_for(lambda: window_ui.read_edit_text(editors[0]).replace("\r\n", "\n") == expected.replace("\r\n", "\n"),
                       "Notepad did not show the saved UTF-8 subscription list", timeout=10)
-        window_ui.click_button(instructions, "OK")
+        window_ui.invoke_dialog_button(instructions, "OK")
+        self.wait_for(lambda: not window_ui.exists(instructions), "The subscriptions instructions did not close",
+                      timeout=10, capture_name=capture_name + "-dismissal-failure")
         window_ui.close_window(notepad)
         self.wait_for(lambda: not window_ui.exists(notepad), "The test Notepad window did not close", timeout=10)
         self.wait_for(lambda: any(item.title == "Stop" and item.enabled for item in window_ui.children(panel)),
-                      "Saving the subscriptions copy did not return to the ready window")
+                      "Saving the subscriptions copy did not return to the ready window",
+                      capture_name=capture_name + "-ready-failure")
 
     def test_background_single_instance_actual_controls_and_quit(self):
         self.launch()

@@ -34,6 +34,8 @@ if os.name == "nt":
     user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetDlgCtrlID.argtypes = [wintypes.HWND]
     user.GetDlgCtrlID.restype = ctypes.c_int
+    user.GetParent.argtypes = [wintypes.HWND]
+    user.GetParent.restype = wintypes.HWND
     user.IsWindow.argtypes = [wintypes.HWND]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
     user.IsWindowEnabled.argtypes = [wintypes.HWND]
@@ -181,6 +183,31 @@ def click_button(window, caption):
     if _describe(window.handle).pid != window.pid or _describe(button.handle).pid != window.pid:
         raise AssertionError("The test window changed ownership")
     if not user.PostMessageW(button.handle, 0x00F5, 0, 0):  # BM_CLICK, no global input
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def invoke_dialog_button(dialog, caption):
+    """Invoke an observed standard dialog button without changing foreground focus."""
+    if not exists(dialog):
+        raise AssertionError("The test dialog changed ownership")
+    current = _describe(dialog.handle)
+    if current.class_name != "#32770" or not current.visible or not current.enabled:
+        raise AssertionError("Expected an enabled standard test dialog: " + repr(current))
+    normalized = lambda value: " ".join(value.replace("&", "").split())
+    buttons = [item for item in children(dialog)
+               if item.class_name.casefold() == "button" and item.visible and item.enabled
+               and normalized(item.title) == normalized(caption)
+               and user.GetParent(item.handle) == dialog.handle]
+    if len(buttons) != 1:
+        raise AssertionError("Expected one enabled dialog button %r: %r" % (caption, children(dialog)))
+    button = buttons[0]
+    if not 0 < button.control_id <= 65535 or not exists(button) or not exists(dialog):
+        raise AssertionError("The test dialog button changed ownership or identifier")
+    # BM_CLICK may do nothing when Notepad has activated another window.
+    # Send the standard button notification to this button's verified parent:
+    # WM_COMMAND, LOWORD = control ID, HIWORD = BN_CLICKED (0), LPARAM = HWND.
+    # This invokes the real dialog handler without foreground input or hooks.
+    if not user.PostMessageW(dialog.handle, 0x0111, button.control_id, button.handle):
         raise ctypes.WinError(ctypes.get_last_error())
 
 

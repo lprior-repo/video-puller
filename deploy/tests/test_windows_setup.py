@@ -88,6 +88,7 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
         self.state = self.install / "state"
         self.desktop = None
         self.setup_count = 0
+        self.uninstall_count = 0
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
@@ -209,10 +210,36 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
         if not uninstallers:
             return
         self.assertEqual(len(uninstallers), 1)
-        log = self.base / "uninstall.log"
+        self.uninstall_count += 1
+        self.captures.mkdir(parents=True, exist_ok=True)
+        log = self.captures / f"uninstall-{self.uninstall_count}.log"
         result = subprocess.run([str(uninstallers[0]), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"],
                                 capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, log.read_text(encoding="utf-8", errors="replace") if log.exists() else repr(result))
+        # Inno deliberately returns from its first phase before its second
+        # phase removes unins.exe and closes the log. Waiting only for the
+        # subprocess races teardown/reinstallation with that remaining work.
+        completed_log = log.with_name(log.stem + "-completed.log")
+        deadline = time.monotonic() + 30
+        content = ""
+        while time.monotonic() < deadline:
+            content = log.read_text(encoding="utf-8-sig", errors="replace") if log.exists() else ""
+            remaining = [path for path in self.install.glob("unins*")
+                         if path.suffix.lower() in (".exe", ".dat", ".msg")]
+            if not remaining and "Removed all? Yes" in content:
+                try:
+                    # The native log denies delete sharing until it closes;
+                    # a successful rename proves the second phase released it.
+                    log.rename(completed_log)
+                    break
+                except PermissionError:
+                    pass
+            time.sleep(0.1)
+        else:
+            self.fail("Inno's second uninstall phase did not finish within 30 seconds:\n" + content)
+        self.assertFalse((self.install / "VideoPuller.exe").exists())
+        self.assertFalse((self.install / "releases").exists())
+        self.assertFalse(self.menu_link.exists())
         if self.desktop is not None:
             self.stopped_by_setup()
 

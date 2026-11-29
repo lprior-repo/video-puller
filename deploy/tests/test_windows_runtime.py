@@ -5,9 +5,11 @@ and Unicode, exercises settings persistence through the HTTP API, checks loopbac
 binding and locked startup, and proves uninstall preserves the archive and state.
 """
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import subprocess
@@ -17,6 +19,47 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def published_snapshot_databases(backup_root):
+    """Discover only atomically published daily snapshots, never staging files."""
+    snapshots = []
+    for database in backup_root.glob("*/database.sqlite"):
+        folder = database.parent
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", folder.name):
+            continue
+        try:
+            if (folder / ".state-backup-marker").read_bytes() == b"complete\n" and database.is_file():
+                snapshots.append(database)
+        except FileNotFoundError:
+            # A concurrent daily prune can remove an older published snapshot.
+            continue
+    return sorted(snapshots)
+
+
+def backup_manifest(backup_root):
+    """Compare every backup file across uninstall after the runtime has stopped."""
+    return {path.relative_to(backup_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in backup_root.rglob("*") if path.is_file()}
+
+
+class SnapshotDiscoveryTests(unittest.TestCase):
+    def test_snapshot_is_not_visible_until_its_directory_is_published(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "2026-11-29.partial"
+            stage.mkdir()
+            (stage / "database.sqlite").write_bytes(b"snapshot fixture")
+            marker = stage / ".state-backup-marker"
+            marker.write_bytes(b"staging\n")
+            self.assertEqual(published_snapshot_databases(root), [])
+            # Production marks complete before the atomic directory rename.
+            # Neither that window nor the earlier SQLite write is publication.
+            marker.write_bytes(b"complete\n")
+            self.assertEqual(published_snapshot_databases(root), [])
+            final = root / "2026-11-29"
+            stage.rename(final)
+            self.assertEqual(published_snapshot_databases(root), [final / "database.sqlite"])
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("VIDEO_PULLER_WINDOWS_PACKAGE"),
@@ -130,10 +173,11 @@ class WindowsPackageRuntimeTest(unittest.TestCase):
         clip.with_suffix(".info.json").write_text(json.dumps({"id": "vp-windows-local-smoke",
             "channel_id": "UC_LOCAL_TEST", "channel": "Smoke Channel", "title": "Local Clip"}), encoding="utf-8")
         self.start()
+        backup_root = self.install / "backups"
         backup_deadline = time.monotonic() + 20
         snapshots = []
         while time.monotonic() < backup_deadline:
-            snapshots = [p for p in (self.install / "backups").glob("*/database.sqlite") if not p.parent.name.startswith(".")]
+            snapshots = published_snapshot_databases(backup_root)
             if snapshots:
                 break
             time.sleep(0.2)
@@ -171,12 +215,19 @@ class WindowsPackageRuntimeTest(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], migrations)
         # Empty-channel startup must neither retire nor delete pre-existing library media.
         self.assertTrue(clip.is_file())
+        # Retention belongs to the running application. Uninstall must preserve
+        # all backup files that exist at its own boundary, including archives and
+        # markers, without relying on an earlier startup's directory inventory.
+        self.assertTrue(published_snapshot_databases(backup_root),
+                        "No completed state snapshot remains before uninstall")
+        backups_before_uninstall = backup_manifest(backup_root)
         self.ps(self.package / "uninstall.ps1", "-InstallRoot", self.install)
         self.assertTrue(database.is_file())
         self.assertTrue(config_path.is_file())
         self.assertTrue(channels.is_file())
         self.assertTrue(clip.is_file())
-        self.assertTrue(all(snapshot.is_file() for snapshot in snapshots))
+        self.assertEqual(backup_manifest(backup_root), backups_before_uninstall,
+                         "Uninstall changed or removed retained backup files")
         self.assertFalse((self.install / "releases").exists())
         self.ps(self.package / "install.ps1", "-InstallRoot", self.install)
         self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["secret_key"], config["secret_key"])

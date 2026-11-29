@@ -124,6 +124,8 @@ jobs:
           name: windows-ui-screenshots
           path: |
             ${{ runner.temp }}/vp-desktop-captures/**/*.png
+            ${{ runner.temp }}/vp-desktop-captures/**/*.json
+            ${{ runner.temp }}/vp-desktop-captures/**/*.log
             ${{ runner.temp }}/vp-setup-captures/**/*.png
             ${{ runner.temp }}/vp-setup-captures/**/*.json
             ${{ runner.temp }}/vp-setup-captures/**/*.log
