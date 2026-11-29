@@ -134,17 +134,17 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
                                     f"/MEDIADIR={self.media}", f"/PORT={self.port}", "/MINFREEGB=1", tasks,
                                     f"/LOG={log}"])
         try:
-            window = wait_button(process, "Next >", timeout=60)
+            window = wait_button(process, "Next", timeout=60)
             if preview:
                 self.assertTrue(any(child.visible and "Where should your videos go?" in child.title
                                     for child in window_ui.children(window)))
                 window_ui.capture_window(window, self.captures / "setup-video-folder.png")
-                window_ui.click_button(window, "Next >")
+                window_ui.click_button(window, "Next")
                 # Wait for the media page to be replaced by the task choices.
                 window = window_ui.wait_window({process.pid}, lambda item: any(
                     child.visible and child.class_name == "TNewCheckListBox"
                     for child in window_ui.children(item)))
-            window_ui.click_button(window, "Next >")
+            window_ui.click_button(window, "Next")
             window = wait_button(process, "Install")
             window_ui.capture_window(window, self.captures / ("setup-ready.png" if preview else "setup-update-ready.png"))
             if preview:

@@ -197,7 +197,9 @@ class WindowsDesktopTests(unittest.TestCase):
             "desktop_log_tail": self.diagnostics(),
         }, ensure_ascii=True, indent=2)
         self.assertTrue(destination.is_file(), "The Save dialog returned a different destination:\n" + details)
-        self.assertIn(destination.name, notepad.title, details)
+        # Notepad follows the Windows preference to hide known extensions.
+        # The exact saved pathname and contents are checked independently.
+        self.assertIn(notepad.title, (destination.name + " - Notepad", destination.stem + " - Notepad"), details)
         self.assertEqual(destination.read_bytes().decode("utf-8"), expected, details)
         editors = [item for item in window_ui.children(notepad)
                    if item.visible and item.class_name.casefold() == "edit"]
