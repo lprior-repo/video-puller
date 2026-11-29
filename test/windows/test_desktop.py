@@ -71,19 +71,27 @@ class WindowsDesktopTests(unittest.TestCase):
     def setUp(self):
         self.process = None
         self.handles = []
+        self.notepads = []
         self.capture = self.capture_root / self._testMethodName
         self.capture.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
         try:
-            if self.process is not None and self.process.poll() is None:
-                try:
-                    self.quit(check=False)
-                finally:
-                    if self.process.poll() is None:
-                        self.process.kill()
-                        self.process.wait(timeout=10)
+            try:
+                for window in self.notepads:
+                    if window_ui.exists(window):
+                        window_ui.close_window(window)
+            finally:
+                if self.process is not None and self.process.poll() is None:
+                    try:
+                        self.quit(check=False)
+                    finally:
+                        if self.process.poll() is None:
+                            self.process.kill()
+                            self.process.wait(timeout=10)
             self.assert_handles_stopped()
+            self.wait_for(lambda: all(not window_ui.exists(window) for window in self.notepads),
+                          "A Notepad window opened by this test did not close", timeout=10)
         finally:
             for handle in self.handles:
                 self.kernel.CloseHandle(handle)
@@ -158,6 +166,40 @@ class WindowsDesktopTests(unittest.TestCase):
             self.process.wait(timeout=10)
         return result
 
+    def open_subscriptions_dialog(self, panel):
+        window_ui.click_button(panel, "Subscriptions file…")
+        return window_ui.wait_window({self.process.pid}, lambda item: item.title == "Save your subscriptions file")
+
+    def save_subscriptions_copy(self, panel, destination, capture_name):
+        with self.http.open(self.url + "/subscriptions/export.txt", timeout=5) as response:
+            expected = response.read().decode("utf-8")
+        dialog = self.open_subscriptions_dialog(panel)
+        window_ui.set_file_name(dialog, destination)
+        window_ui.capture_window(dialog, self.capture / (capture_name + "-save-dialog.png"))
+        window_ui.click_button(dialog, "Save")
+        instructions = window_ui.wait_window({self.process.pid}, lambda item: item.title == "Your subscriptions file")
+        self.assertEqual(destination.read_bytes().decode("utf-8"), expected)
+        self.assertTrue(any("Import subscriptions.txt" in item.title
+                            for item in window_ui.children(instructions)))
+        window_ui.capture_window(instructions, self.capture / (capture_name + "-instructions.png"))
+
+        # ShellExecute launches this test's Notepad from the desktop. Enumerate
+        # only its descendants, then act on the observed file-specific window.
+        notepad = window_ui.wait_window({self.process.pid}, lambda item:
+            item.class_name.casefold() == "notepad" and destination.name in item.title)
+        self.notepads.append(notepad)
+        editors = [item for item in window_ui.children(notepad)
+                   if item.visible and item.class_name.casefold() == "edit"]
+        self.assertEqual(len(editors), 1, repr(window_ui.children(notepad)))
+        self.wait_for(lambda: window_ui.read_edit_text(editors[0]).replace("\r\n", "\n") == expected.replace("\r\n", "\n"),
+                      "Notepad did not show the saved UTF-8 subscription list", timeout=10)
+        window_ui.capture_window(notepad, self.capture / (capture_name + "-notepad.png"))
+        window_ui.click_button(instructions, "OK")
+        window_ui.close_window(notepad)
+        self.wait_for(lambda: not window_ui.exists(notepad), "The test Notepad window did not close", timeout=10)
+        self.wait_for(lambda: any(item.title == "Stop" and item.enabled for item in window_ui.children(panel)),
+                      "Saving the subscriptions copy did not return to the ready window")
+
     def test_background_single_instance_actual_controls_and_quit(self):
         self.launch()
         panel = self.wait_ready()
@@ -212,6 +254,61 @@ class WindowsDesktopTests(unittest.TestCase):
         self.launch("restarted")
         self.wait_ready()
         self.capture_descendants()
+        self.quit()
+        self.assert_handles_stopped()
+
+    def test_subscriptions_save_private_state_guard_and_recovery(self):
+        self.launch()
+        panel = self.wait_ready()
+        first_tree = self.capture_descendants()
+        desired = self.state / "ytdl-sub/desired-channels.txt"
+        saved = "Saved Québec 漢字 = https://www.youtube.com/@saved-channel\n"
+        desired.write_text(saved, encoding="utf-8")
+        copies = self.base / "Editable copies"
+        copies.mkdir(exist_ok=True)
+        destination = copies / "subscriptions Québec 漢字.txt"
+        self.save_subscriptions_copy(panel, destination, "subscriptions-saved")
+        self.assertIn(saved.strip(), destination.read_text(encoding="utf-8"))
+        self.assertEqual(desired.read_text(encoding="utf-8"), saved)
+
+        # Restart with no subscriptions, keeping the test wholly offline. This
+        # also covers the file action starting a stopped server before an error.
+        desired.unlink()
+        window_ui.click_button(panel, "Stop")
+        self.wait_for(lambda: (self.capture / "stopped.png").exists() and self.health() is None,
+                      "The server did not stop before the file-error recovery test", timeout=45)
+        self.assert_handles_stopped(first_tree)
+        dialog = self.open_subscriptions_dialog(panel)
+        self.capture_descendants()
+        protected = self.state / "ytdl-sub/channels.txt"
+        original = protected.read_bytes()
+        window_ui.set_file_name(dialog, protected)
+        window_ui.click_button(dialog, "Save")
+        confirmation = window_ui.wait_window({self.process.pid}, lambda item:
+            any(child.visible and child.enabled and child.title.replace("&", "") == "Yes"
+                for child in window_ui.children(item)))
+        self.assertTrue(any("channels.txt" in child.title for child in window_ui.children(confirmation)))
+        window_ui.click_button(confirmation, "Yes")
+
+        def rejected_but_ready():
+            controls = window_ui.children(panel)
+            return (any("Ready" in item.title and "file not saved" in item.title for item in controls)
+                    and any("Choose a folder such as Documents" in item.title for item in controls)
+                    and all(any(item.title == title and item.enabled for item in controls)
+                            for title in ("Stop", "Open Video Puller", "Subscriptions file…")))
+
+        self.wait_for(rejected_but_ready, "A rejected private path did not keep healthy server controls available")
+        self.assertEqual(protected.read_bytes(), original, "The authoritative channels file was overwritten")
+        self.assertEqual(self.health()["status"], "ok")
+        self.assertFalse((self.capture / "error.png").exists(), "A file error was presented as server failure")
+        window_ui.capture_window(panel, self.capture / "subscriptions-private-path-rejected.png")
+
+        # A new file operation must work immediately after the inline error.
+        desired.write_text(saved, encoding="utf-8")
+        recovered = copies / "subscriptions recovered.txt"
+        self.save_subscriptions_copy(panel, recovered, "subscriptions-recovered")
+        self.assertEqual(recovered.read_bytes(), destination.read_bytes())
+        self.assertEqual(protected.read_bytes(), original)
         self.quit()
         self.assert_handles_stopped()
 

@@ -792,42 +792,65 @@ internal sealed class DesktopContext : ApplicationContext
     {
         try
         {
-            SetState("Opening subscriptions…", "Making an editable copy of your saved subscriptions.", running, true, "subscriptions");
-            await Task.Run(delegate { server.Start(cancellation.Token); });
-            if (quitting) return;
-            string text = await Task.Run(delegate { return server.ExportSubscriptions(); });
-            if (quitting) return;
-            using (SaveFileDialog dialog = new SaveFileDialog())
+            bool saved = false;
+            Exception failure = null;
+            try
             {
-                dialog.Title = "Save your subscriptions file";
-                dialog.Filter = "Text files (*.txt)|*.txt";
-                dialog.DefaultExt = "txt"; dialog.AddExtension = true; dialog.OverwritePrompt = true;
-                dialog.FileName = "subscriptions.txt";
-                dialog.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-                if (dialog.ShowDialog(panel) == DialogResult.OK && !quitting)
+                SetState("Opening subscriptions…", "Making an editable copy of your saved subscriptions.", running, true, "subscriptions");
+                await Task.Run(delegate { server.Start(cancellation.Token); });
+                if (quitting) return;
+                string text = await Task.Run(delegate { return server.ExportSubscriptions(); });
+                if (quitting) return;
+                using (SaveFileDialog dialog = new SaveFileDialog())
                 {
-                    string path = Installation.FullPath(dialog.FileName);
-                    if (Installation.Within(path, installation.StateDirectory) || Installation.Within(path, installation.Root))
-                        throw new InvalidOperationException("Choose a folder such as Documents for your editable copy. Video Puller's internal files are managed automatically.");
-                    File.WriteAllText(path, text, new UTF8Encoding(false));
-                    ProcessStartInfo notepad = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe"));
-                    notepad.Arguments = "\"" + path + "\"";
-                    notepad.UseShellExecute = true;
-                    Process.Start(notepad);
-                    MessageBox.Show(panel, "Edit and save this copy, then choose ‘Import subscriptions.txt’ in Video Puller. Import adds channels to your saved list. Remove subscriptions from the dashboard.",
-                        "Your subscriptions file", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    dialog.Title = "Save your subscriptions file";
+                    dialog.Filter = "Text files (*.txt)|*.txt";
+                    dialog.DefaultExt = "txt"; dialog.AddExtension = true; dialog.OverwritePrompt = true;
+                    dialog.FileName = "subscriptions.txt";
+                    dialog.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                    if (dialog.ShowDialog(panel) == DialogResult.OK && !quitting)
+                    {
+                        string path = Installation.FullPath(dialog.FileName);
+                        if (Installation.Within(path, installation.StateDirectory) || Installation.Within(path, installation.Root))
+                            throw new InvalidOperationException("Choose a folder such as Documents for your editable copy. Video Puller's internal files are managed automatically.");
+                        File.WriteAllText(path, text, new UTF8Encoding(false));
+                        saved = true;
+                        ProcessStartInfo notepad = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe"));
+                        notepad.Arguments = "\"" + path + "\"";
+                        notepad.UseShellExecute = true;
+                        Process.Start(notepad);
+                        MessageBox.Show(panel, "Edit and save this copy, then choose ‘Import subscriptions.txt’ in Video Puller. Import adds channels to your saved list. Remove subscriptions from the dashboard.",
+                            "Your subscriptions file", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
                 }
+                if (!quitting) SetState("Ready", "Manage your channels here, then enjoy your videos in Jellyfin.", true, false, "ready");
             }
-            if (!quitting) SetState("Ready", "Manage your channels here, then enjoy your videos in Jellyfin.", true, false, "ready");
+            catch (OperationCanceledException) { }
+            catch (Exception exception) { failure = exception; }
+            if (failure != null && !quitting) await SubscriptionsError(failure, saved);
         }
-        catch (OperationCanceledException) { }
-        catch (Exception exception) { if (!quitting) Error(exception); }
         finally
         {
             if (!quitting) busy = false;
             if (Object.ReferenceEquals(starting, cancellation)) starting = null;
             cancellation.Dispose();
         }
+    }
+
+    private async Task SubscriptionsError(Exception exception, bool saved)
+    {
+        ServerState state = ServerState.Starting;
+        Exception probeFailure = null;
+        try { state = await Task.Run(delegate { return server.Probe(); }); }
+        catch (Exception failure) { probeFailure = failure; }
+        if (quitting) return;
+        if (probeFailure != null) { log.Write(probeFailure.ToString()); Error(exception); return; }
+        if (state != ServerState.Running) { running = false; Error(exception); return; }
+
+        log.Write(exception.ToString());
+        SetState(saved ? "Ready — file saved" : "Ready — file not saved", exception.Message,
+            true, false, "subscriptions-error");
+        ShowPanel();
     }
 
     private void SetState(string title, string detail, bool ready, bool working, string capture)

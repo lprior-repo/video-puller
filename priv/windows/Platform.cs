@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -46,6 +47,18 @@ internal static class Platform
             string path = Path.GetFullPath(args[1]);
             switch (args[0])
             {
+                case "open-directory":
+                    if (!Directory.Exists(path)) throw new DirectoryNotFoundException();
+                    // Ask the user's shell to open the folder, then return. Explorer
+                    // may reuse an existing window or keep running for its lifetime.
+                    // This helper never waits for or terminates that GUI process.
+                    using (Process opened = Process.Start(new ProcessStartInfo(path)
+                    {
+                        UseShellExecute = true,
+                        Verb = "open",
+                        ErrorDialog = false
+                    })) { }
+                    break;
                 case "free-space":
                     if (!Directory.Exists(path)) throw new DirectoryNotFoundException();
                     ulong available, total, free;

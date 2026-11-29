@@ -123,9 +123,9 @@ jobs:
         with:
           name: windows-ui-screenshots
           path: |
-            ${{ runner.temp }}/vp-desktop-captures/*.png
-            ${{ runner.temp }}/vp-setup-captures/*.png
-            ${{ runner.temp }}/vp-ui-screenshots/*.png
+            ${{ runner.temp }}/vp-desktop-captures/**/*.png
+            ${{ runner.temp }}/vp-setup-captures/**/*.png
+            ${{ runner.temp }}/vp-ui-screenshots/**/*.png
           if-no-files-found: ignore
       - name: Publish verified Setup artifact
         if: ${{ success() && steps.process_tests.outcome == 'success' && steps.runtime_tests.outcome == 'success' && steps.desktop_tests.outcome == 'success' && steps.setup_tests.outcome == 'success' && steps.ui_tests.outcome == 'success' }}

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import time
 import zlib
 
@@ -30,9 +32,16 @@ if os.name == "nt":
     user.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.GetDlgCtrlID.argtypes = [wintypes.HWND]
+    user.GetDlgCtrlID.restype = ctypes.c_int
+    user.IsWindow.argtypes = [wintypes.HWND]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
     user.IsWindowEnabled.argtypes = [wintypes.HWND]
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                        wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                                        ctypes.POINTER(ctypes.c_size_t)]
+    user.SendMessageTimeoutW.restype = ctypes.c_ssize_t
     user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     user.GetDC.argtypes = [wintypes.HWND]
@@ -58,6 +67,7 @@ class Window:
     class_name: str
     visible: bool
     enabled: bool
+    control_id: int = 0
 
 
 class ProcessEntry(ctypes.Structure):
@@ -100,15 +110,24 @@ def descendants(process_ids):
         kernel.CloseHandle(snapshot)
 
 
-def _describe(handle):
+def _pid(handle):
     pid = wintypes.DWORD()
     user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+    return pid.value
+
+
+def _describe(handle):
     title = ctypes.create_unicode_buffer(min(user.GetWindowTextLengthW(handle) + 1, 65536))
     user.GetWindowTextW(handle, title, len(title))
     kind = ctypes.create_unicode_buffer(256)
     user.GetClassNameW(handle, kind, len(kind))
-    return Window(handle, pid.value, title.value, kind.value,
-                  bool(user.IsWindowVisible(handle)), bool(user.IsWindowEnabled(handle)))
+    return Window(handle, _pid(handle), title.value, kind.value,
+                  bool(user.IsWindowVisible(handle)), bool(user.IsWindowEnabled(handle)),
+                  user.GetDlgCtrlID(handle))
+
+
+def exists(window):
+    return bool(user.IsWindow(window.handle)) and _pid(window.handle) == window.pid
 
 
 def windows(process_ids, visible_only=True):
@@ -117,9 +136,10 @@ def windows(process_ids, visible_only=True):
 
     @CALLBACK
     def collect(handle, _):
-        item = _describe(handle)
-        if item.pid in allowed and (item.visible or not visible_only):
-            result.append(item)
+        if _pid(handle) in allowed:
+            item = _describe(handle)
+            if item.visible or not visible_only:
+                result.append(item)
         return True
 
     user.EnumWindows(collect, 0)
@@ -131,9 +151,8 @@ def children(window):
 
     @CALLBACK
     def collect(handle, _):
-        item = _describe(handle)
-        if item.pid == window.pid:
-            result.append(item)
+        if _pid(handle) == window.pid:
+            result.append(_describe(handle))
         return True
 
     user.EnumChildWindows(window.handle, collect, 0)
@@ -172,7 +191,65 @@ def close_window(window):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _send(window, message, wparam=0, lparam=0, timeout=2000):
+    if not exists(window):
+        raise AssertionError("The test window changed ownership")
+    result = ctypes.c_size_t()
+    # SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: an unresponsive test
+    # window cannot block the suite, and no input is sent to the foreground app.
+    ctypes.set_last_error(0)
+    if not user.SendMessageTimeoutW(window.handle, message, wparam, lparam, 0x23,
+                                    timeout, ctypes.byref(result)):
+        error = ctypes.get_last_error()
+        if not error or error == 1460:
+            raise TimeoutError("The test window did not respond before the UI deadline")
+        raise ctypes.WinError(error)
+    return result.value
+
+
+def read_edit_text(edit):
+    if edit.class_name.casefold() != "edit":
+        raise AssertionError("Expected an observed standard Edit control")
+    length = _send(edit, 0x000E)  # WM_GETTEXTLENGTH
+    if length > 1048576:
+        raise AssertionError("Unexpectedly large test text field")
+    value = ctypes.create_unicode_buffer(length + 1)
+    _send(edit, 0x000D, len(value), ctypes.cast(value, ctypes.c_void_p).value)  # WM_GETTEXT
+    return value.value
+
+
+def set_file_name(dialog, path):
+    """Set only the observed filename Edit in this owned Windows Save dialog."""
+    value = str(Path(path).absolute())
+    edits = [item for item in children(dialog)
+             if item.visible and item.enabled and item.class_name.casefold() == "edit"]
+    # Common Item Dialog uses 1001; the classic common dialog uses edt1/1152.
+    identified = [item for item in edits if item.control_id in (1001, 1152)]
+    choices = identified if len(identified) == 1 else edits
+    if len(choices) != 1:
+        raise AssertionError("The filename field was not unique: " + repr(children(dialog)))
+    edit = choices[0]
+    buffer = ctypes.create_unicode_buffer(value)
+    if not _send(edit, 0x000C, 0, ctypes.cast(buffer, ctypes.c_void_p).value):  # WM_SETTEXT
+        raise AssertionError("The Save dialog rejected its filename")
+    if read_edit_text(edit) != value:
+        raise AssertionError("The Save dialog did not retain the exact Unicode filename")
+
+
 def capture_window(window, destination):
+    """Bound PrintWindow in a helper process; never let a hung HWND stall CI."""
+    if not exists(window):
+        raise AssertionError("The test window changed ownership")
+    path = Path(destination).absolute()
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--capture-window",
+                             str(window.handle), str(window.pid), str(path)],
+                            capture_output=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError("Window capture failed: " + result.stderr.decode("utf-8", errors="replace"))
+    return path
+
+
+def _capture_window(window, destination):
     if _describe(window.handle).pid != window.pid:
         raise AssertionError("The test window changed ownership")
     rectangle = wintypes.RECT()
@@ -218,3 +295,9 @@ def capture_window(window, destination):
             gdi.DeleteDC(memory)
         if screen:
             user.ReleaseDC(None, screen)
+
+
+if __name__ == "__main__":
+    if os.name != "nt" or len(sys.argv) != 5 or sys.argv[1] != "--capture-window":
+        raise SystemExit("This helper requires an owned Windows HWND, PID and PNG path.")
+    _capture_window(Window(int(sys.argv[2]), int(sys.argv[3]), "", "", True, True), sys.argv[4])

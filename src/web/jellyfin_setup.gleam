@@ -644,6 +644,18 @@ fn library_setup(
         [text("This is the exact folder to add in Jellyfin.")],
       ),
       jellyfin_link(jellyfin_url),
+      p([class("setup-muted setup-install-help")], [
+        text("Need Jellyfin first? "),
+        a(
+          [
+            href("https://jellyfin.org/docs/general/installation/windows/"),
+            attribute("target", "_blank"),
+            attribute("rel", "noopener noreferrer"),
+          ],
+          [text("Open the Windows setup guide")],
+        ),
+        text("."),
+      ]),
       details([class("setup-library-tips")], [
         summary([], [text("A couple of library tips")]),
         p([], [
@@ -711,6 +723,10 @@ fn schedule_description(minutes: Int) -> String {
 fn setup_script() -> String {
   "
   (() => {
+    if (window.location.hash === '#subscription-controls') {
+      const settings = document.getElementById('subscription-controls');
+      if (settings) settings.open = true;
+    }
     const uploadError = document.getElementById('subscription-file-error');
     const uploadInput = document.getElementById('subscription-file');
     if (uploadError && uploadInput) uploadInput.focus();
@@ -757,11 +773,12 @@ fn styles() -> String {
   .jellyfin-setup input[type=url], .jellyfin-setup input[type=text] { display: block; width: 100%; min-width: 0; padding: 12px 13px; color: #f1f3fa; background: #0e1420; border: 1px solid #45506a; border-radius: 7px; font-size: .88rem; }
   .jellyfin-setup input::placeholder { color: #7c879d; }
   .jellyfin-setup input:focus-visible, .jellyfin-setup button:focus-visible, .jellyfin-setup a:focus-visible, .jellyfin-setup summary:focus-visible { outline: 3px solid #ac94f5; outline-offset: 3px; }
-  .setup-primary, .setup-secondary { display: inline-flex; align-items: center; justify-content: center; padding: 11px 16px; border: 1px solid transparent; border-radius: 7px; font-size: .85rem; font-weight: 650; text-decoration: none; line-height: 1.3; }
-  .setup-primary { background: #b49aef; color: #171126; }
-  .setup-primary:hover { background: #c4b0f7; }
-  .setup-secondary { background: #242c3e; color: #e6e8f3; border-color: #46506a; }
-  .setup-secondary:hover { background: #30394f; text-decoration: none; }
+  .jellyfin-setup .setup-primary, .jellyfin-setup .setup-secondary { display: inline-flex; align-items: center; justify-content: center; padding: 11px 16px; border: 1px solid transparent; border-radius: 7px; font-size: .85rem; font-weight: 650; text-decoration: none; line-height: 1.3; text-transform: none; box-shadow: none; transform: none; }
+  .jellyfin-setup .setup-primary { background: #b49aef; color: #171126; }
+  .jellyfin-setup .setup-primary:hover { background: #c4b0f7; box-shadow: none; transform: none; }
+  .jellyfin-setup .setup-primary:disabled:hover { background: #b49aef; }
+  .jellyfin-setup .setup-secondary { background: #242c3e; color: #e6e8f3; border-color: #46506a; }
+  .jellyfin-setup .setup-secondary:hover { background: #30394f; text-decoration: none; box-shadow: none; transform: none; }
   .setup-heading > .setup-jellyfin-link { flex-shrink: 0; margin-top: 8px; }
   .setup-channel-form { margin-top: 22px; }
   .setup-channel-form > label, .setup-name-option label { display: block; font-size: .82rem; font-weight: 600; margin-bottom: 8px; }
@@ -799,6 +816,8 @@ fn styles() -> String {
   .setup-path-row input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace !important; font-size: .76rem !important; }
   .setup-path-row button { flex-shrink: 0; font-size: .76rem; }
   .setup-copy-feedback { min-height: 34px; margin: 8px 0 12px; font-size: .72rem; line-height: 1.55; color: #9eacc4; }
+  .setup-install-help { margin-top: 13px; font-size: .76rem; }
+  .setup-install-help a { color: #c7b5f4; }
   .setup-library-tips { margin-top: 20px; padding-top: 17px; border-top: 1px solid #30384b; font-size: .78rem; color: #9faac0; }
   .setup-library-tips p { margin-top: 10px; line-height: 1.65; }
   .setup-notice { border: 1px solid #465873; background: #1b293c; border-radius: 9px; padding: 14px 18px; margin-bottom: 22px; font-size: .86rem; }
@@ -813,8 +832,8 @@ fn styles() -> String {
   .setup-live-bar { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 20px 22px; border: 1px solid #343e54; border-radius: 11px; background: #171e2d; }
   .setup-live-title { font-size: .92rem; font-weight: 600; margin-bottom: 4px; }
   .setup-live-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
-  .setup-text-button { background: none; border: 0; color: #b4bfd3; font-size: .77rem !important; padding: 10px; }
-  .setup-text-button:hover { color: #fff; text-decoration: underline; }
+  .jellyfin-setup .setup-text-button { background: none; border: 0; color: #b4bfd3; font-size: .77rem; padding: 10px; text-transform: none; box-shadow: none; }
+  .jellyfin-setup .setup-text-button:hover { background: none; color: #fff; text-decoration: underline; box-shadow: none; transform: none; }
   .jellyfin-setup button:disabled { cursor: default; opacity: .55; }
   .setup-check-errors { margin: 14px 0; padding: 13px 17px; border-radius: 8px; background: #32252b; color: #e3b7be; font-size: .82rem; }
   .setup-check-errors summary { cursor: pointer; }

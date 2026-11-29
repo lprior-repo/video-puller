@@ -293,6 +293,7 @@ from that prompt so `cl.exe` uses the x64 toolchain. Run from the repository roo
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\build-setup.ps1 -PackageDirectory .\dist\windows\video-puller-windows-x64 -OutputDirectory .\dist\windows
 ```
 
 The result is under `dist\windows`. The build:
@@ -325,12 +326,28 @@ preserves state and media. It also exercises native free-space/volume queries,
 Unicode-path ledger flushing, refusal to overwrite a published snapshot, and
 the application's actual SQLite snapshot publication. Native process tests
 exercise process-tree shutdown. Additional gates exercise the Setup executable,
-desktop startup and shutdown, and the bundled Jellyfin installer. Only successful
-Windows branch pushes publish an immutable preview release; pull-request jobs
-do not publish releases.
+desktop startup and shutdown, and opening/cancelling the bundled Jellyfin installer.
 
-These tests use local synthetic media and do not contact YouTube or access a
-browser profile. A successful workflow proves that tested Windows Server runner
+The browser gate runs the real shipped application in Microsoft Edge. It clicks
+forms and checks persisted state and worker results, including:
+
+| Screen | Interactions checked |
+| --- | --- |
+| Your library | Add a channel, copy the exact library path, create/export TXT, additive import, duplicates, malformed/oversized/non-UTF-8 files, and focus after an error |
+| Subscription controls | Preserve a custom saved interval, start/pause real scheduling, show an active check accurately, reconcile saved media, and report a failed check without losing media |
+| Download a video | Keyboard entry, preserved invalid input, all-or-nothing batch validation, successful batches, and the explicit YouTube start choice |
+| Advanced settings | Save and reload every setting, preserve invalid drafts, reject invalid sizes, and verify the actual arguments used by the next download worker |
+| Queue and History | Keep pending/active jobs visible, refresh completed work, filter completed/failed records, retry a failed job, and open containing folders |
+| Desktop controls | Start/Stop, duplicate launches, quit/crash cleanup, actual TXT Save As and Notepad content, rejected private-file overwrite, and recovery |
+
+The workflow saves screenshots of desktop dialogs and browser pages, including
+populated, empty, error and narrow-screen states. Only successful Windows branch
+pushes publish an immutable preview release; pull-request jobs do not publish releases.
+
+Browser tests use controlled downloader commands and local fixture files; the
+real scheduler, worker pool, database and web UI remain in use. They do not test
+media playback or contact YouTube. No test accesses a browser profile.
+A successful workflow proves that tested Windows Server runner
 path; still perform the one-channel and Jellyfin playback walkthrough on your
 Windows 11 PC. It does not certify account-specific YouTube access, every GPU or
 Jellyfin client, network/removable storage, or hard power-loss behavior. Windows

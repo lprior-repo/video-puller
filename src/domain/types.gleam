@@ -5,7 +5,9 @@
 import core/pool_types.{type WorkerPoolSubject}
 import domain/core_types
 import gleam/erlang/process.{type Subject}
+import gleam/list
 import gleam/option.{type Option}
+import gleam/string
 
 // Re-export core types for backwards compatibility
 pub type JobId =
@@ -74,8 +76,8 @@ fn crypto_strong_rand_bytes(n: Int) -> BitArray
 fn bytes_to_hex(bytes: BitArray) -> String {
   bytes
   |> bit_array_to_list()
-  |> list_map(byte_to_hex)
-  |> string_join("")
+  |> list.map(byte_to_hex)
+  |> string.concat
 }
 
 @external(erlang, "binary", "bin_to_list")
@@ -108,9 +110,3 @@ fn hex_char(n: Int) -> String {
     _ -> "0"
   }
 }
-
-@external(erlang, "lists", "map")
-fn list_map(list: List(a), f: fn(a) -> b) -> List(b)
-
-@external(erlang, "erlang", "iolist_to_binary")
-fn string_join(list: List(String), sep: String) -> String

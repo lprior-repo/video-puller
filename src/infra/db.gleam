@@ -20,10 +20,15 @@ pub type DbError {
   MigrationError(String)
 }
 
+// esqlite's filename charlist is a sequence of UTF-8 bytes. Preserve those
+// bytes instead of converting the path to Unicode code points at this boundary.
+@external(erlang, "db_ffi", "open_utf8")
+fn open_utf8(path: String) -> Result(Db, sqlight.Error)
+
 /// Open a connection to the SQLite database
 /// The database file will be created if it doesn't exist
 pub fn connect(path: String) -> Result(Db, DbError) {
-  case sqlight.open(path) {
+  case open_utf8(path) {
     Ok(conn) -> Ok(conn)
     Error(err) ->
       Error(ConnectionError(

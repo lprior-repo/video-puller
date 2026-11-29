@@ -69,8 +69,10 @@ try {
     } finally { $bootstrap.Dispose() }
     $compiler = Join-Path $compilerDirectory 'ISCC.exe'
     if (-not (Test-Path -LiteralPath $compiler)) { throw 'The portable compiler is missing ISCC.exe.' }
-    $compilerVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($compiler).ProductVersion
-    if (-not $compilerVersion.StartsWith($lock.artifacts.inno_setup.version, [StringComparison]::Ordinal)) {
+    # ISCC.exe's PE ProductVersion is 0.0.0.0; the compiler engine exposes its
+    # actual release version through the documented --version command.
+    $compilerVersion = (& $compiler '--version' | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $compilerVersion -ne $lock.artifacts.inno_setup.version) {
         throw "Unexpected Inno Setup compiler version: $compilerVersion"
     }
     $vendor = Get-SetupDependency $lock.artifacts.jellyfin

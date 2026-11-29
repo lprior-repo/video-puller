@@ -1,7 +1,12 @@
+import core/subscription_manager
 import domain/core_types
-import domain/subscription_types.{DiscoveredVideo, SubscriptionStatus}
+import domain/subscription_types.{
+  DiscoveredVideo, SubscriptionConfig, SubscriptionStatus,
+}
+import engine/channel_import
 import engine/subscription_progress.{Snapshot}
 import engine/ytdl_sub
+import engine/ytdlp
 import envoy
 import gleam/erlang/process
 import gleam/http
@@ -275,7 +280,7 @@ pub fn create_job_creates_and_redirects_test() {
   let request =
     simulate.request(http.Post, "/jobs")
     |> simulate.form_body([
-      #("url", "https://youtube.com/watch?v=dQw4w9WgXcQ"),
+      #("url", "https://example.com/queued-video"),
     ])
 
   let response = handlers.create_job(request, ctx)
@@ -283,10 +288,10 @@ pub fn create_job_creates_and_redirects_test() {
   // Should return 303 See Other (redirect)
   response.status |> should.equal(303)
 
-  // Should redirect to dashboard
+  // Should redirect to the visible queue
   response
   |> response.get_header("location")
-  |> should.equal(Ok("/"))
+  |> should.equal(Ok("/queue"))
 
   // Verify job was inserted into database
   let jobs = case repo.list_jobs(conn, None) {
@@ -301,7 +306,7 @@ pub fn create_job_creates_and_redirects_test() {
     Error(_) -> panic as "No job found"
   }
 
-  job.url |> should.equal("https://youtube.com/watch?v=dQw4w9WgXcQ")
+  job.url |> should.equal("https://example.com/queued-video")
   job.status |> should.equal(core_types.Pending)
 
   cleanup_test_db(conn, "create_job_success")
@@ -686,7 +691,349 @@ pub fn health_detects_unresponsive_scheduler_with_connected_database_test() {
   body |> string.contains("\"scheduler\":\"unresponsive\"") |> should.be_true()
   cleanup_test_db(conn, "health_hung_scheduler")
 }
+
 // Note: Testing disconnected database is not feasible with SQLite in-process
 // because using a closed connection causes a BEAM-level badarg that isn't
 // caught by Result types. In production, connection failures would typically
 // occur during connection establishment, not after closure.
+
+pub fn queue_keeps_pending_and_downloading_jobs_and_refreshes_test() {
+  let #(conn, ctx) = setup_test_db("queue_states")
+  list.each(
+    [
+      #("pending", core_types.Pending),
+      #("active", core_types.Downloading(47)),
+      #("complete", core_types.Completed),
+      #("failed", core_types.Failed("fixture failure")),
+    ],
+    fn(item) {
+      let id = core_types.new_job_id(item.0)
+      repo.insert_job(conn, id, "https://fixture.invalid/" <> item.0, 1)
+      |> should.be_ok()
+      repo.update_status(conn, id, item.1, 2) |> should.be_ok()
+    },
+  )
+  let page =
+    handlers.queue(simulate.request(http.Get, "/queue"), ctx)
+    |> simulate.read_body
+  page |> string.contains("fixture.invalid/pending") |> should.be_true()
+  page |> string.contains("fixture.invalid/active") |> should.be_true()
+  page |> string.contains("47%") |> should.be_true()
+  page |> string.contains("fixture.invalid/complete") |> should.be_false()
+  page |> string.contains("fixture.invalid/failed") |> should.be_false()
+  page |> string.contains("location.reload()") |> should.be_true()
+  cleanup_test_db(conn, "queue_states")
+}
+
+pub fn history_filters_apply_to_rows_and_active_tab_test() {
+  let #(conn, ctx) = setup_test_db("history_filters")
+  list.each(
+    [
+      #("complete", core_types.Completed),
+      #("failed", core_types.Failed("fixture failure")),
+      #("active", core_types.Downloading(13)),
+    ],
+    fn(item) {
+      let id = core_types.new_job_id(item.0)
+      repo.insert_job(conn, id, "https://fixture.invalid/" <> item.0, 1)
+      |> should.be_ok()
+      repo.update_status(conn, id, item.1, 2) |> should.be_ok()
+    },
+  )
+  list.each(
+    [
+      #("completed", True, False),
+      #("failed", False, True),
+      #("all", True, True),
+      #("invalid", True, True),
+    ],
+    fn(item) {
+      let page =
+        handlers.history(
+          simulate.request(http.Get, "/history?filter=" <> item.0),
+          ctx,
+        )
+        |> simulate.read_body
+      page
+      |> string.contains("fixture.invalid/complete")
+      |> should.equal(item.1)
+      page |> string.contains("fixture.invalid/failed") |> should.equal(item.2)
+      page |> string.contains("fixture.invalid/active") |> should.be_false()
+      page |> string.contains("aria-current=\"page\"") |> should.be_true()
+    },
+  )
+  cleanup_test_db(conn, "history_filters")
+}
+
+pub fn invalid_batch_preserves_every_line_and_inserts_nothing_test() {
+  let #(conn, ctx) = setup_test_db("batch_atomic_validation")
+  let urls =
+    "https://example.com/valid\n\nnot-a-url\nhttps://example.com/also-valid"
+  let response =
+    simulate.request(http.Post, "/jobs/batch")
+    |> simulate.form_body([#("urls", urls)])
+    |> handlers.create_batch_jobs(ctx)
+  response.status |> should.equal(400)
+  let page = simulate.read_body(response)
+  page |> string.contains("Line 3:") |> should.be_true()
+  page |> string.contains("No links were added") |> should.be_true()
+  page |> string.contains(urls) |> should.be_true()
+  repo.list_jobs(conn, None) |> should.equal(Ok([]))
+  cleanup_test_db(conn, "batch_atomic_validation")
+}
+
+pub fn valid_batch_queues_all_other_site_urls_test() {
+  let #(conn, ctx) = setup_test_db("batch_valid")
+  let response =
+    simulate.request(http.Post, "/jobs/batch")
+    |> simulate.form_body([
+      #("urls", "https://example.com/one\n\n https://example.com/two "),
+    ])
+    |> handlers.create_batch_jobs(ctx)
+  response.status |> should.equal(303)
+  response |> response.get_header("location") |> should.equal(Ok("/queue"))
+  repo.list_jobs(conn, None) |> should.be_ok() |> list.length |> should.equal(2)
+  cleanup_test_db(conn, "batch_valid")
+}
+
+pub fn malformed_http_urls_are_rejected_before_queueing_test() {
+  let #(conn, ctx) = setup_test_db("url_structure")
+  list.each(
+    [
+      "https://",
+      "https:///path",
+      "https://example.com/a b",
+      "https://example.com/one\nhttps://example.com/two",
+    ],
+    fn(url) {
+      let response =
+        simulate.request(http.Post, "/jobs")
+        |> simulate.form_body([#("url", url)])
+        |> handlers.create_job(ctx)
+      response.status |> should.equal(400)
+    },
+  )
+  repo.list_jobs(conn, None) |> should.equal(Ok([]))
+  cleanup_test_db(conn, "url_structure")
+}
+
+fn custom_download_settings() -> List(#(String, String)) {
+  [
+    #("output_directory", "/tmp/Video Puller custom downloads"),
+    #("format", "best[height<=720]"),
+    #("max_filesize", "750M"),
+    #("audio_only", "true"),
+    #("audio_format", "opus"),
+    #("allow_playlist", "true"),
+    #("download_timeout_minutes", "11"),
+    #("rate_limit_delay_ms", "750"),
+    #("bandwidth_limit", "2M"),
+  ]
+}
+
+pub fn settings_save_persists_all_fields_and_renders_feedback_test() {
+  let #(conn, ctx) = setup_test_db("settings_roundtrip")
+  let saved =
+    simulate.request(http.Post, "/settings")
+    |> simulate.form_body(custom_download_settings())
+    |> handlers.update_settings(ctx)
+  saved
+  |> response.get_header("location")
+  |> should.equal(Ok("/settings?saved=true"))
+  let config = repo.get_download_config(conn) |> should.be_ok()
+  config.output_directory |> should.equal("/tmp/Video Puller custom downloads")
+  config.format |> should.equal("best[height<=720]")
+  config.max_filesize |> should.equal("750M")
+  config.audio_only |> should.be_true()
+  config.audio_format |> should.equal(ytdlp.OPUS)
+  config.allow_playlist |> should.be_true()
+  config.download_timeout_ms |> should.equal(660_000)
+  config.rate_limit_delay_ms |> should.equal(750)
+  config.bandwidth_limit |> should.equal("2M")
+  config.use_channel_folders |> should.be_false()
+  let page =
+    handlers.settings(simulate.request(http.Get, "/settings?saved=true"), ctx)
+    |> simulate.read_body
+  page |> string.contains("Download settings saved") |> should.be_true()
+  let download =
+    handlers.dashboard(simulate.request(http.Get, "/download"), ctx)
+    |> simulate.read_body
+  download |> string.contains(config.output_directory) |> should.be_true()
+  download |> string.contains(ctx.output_directory) |> should.be_false()
+  cleanup_test_db(conn, "settings_roundtrip")
+}
+
+pub fn invalid_settings_preserve_draft_and_do_not_change_database_test() {
+  let #(conn, ctx) = setup_test_db("settings_validation")
+  let before = repo.get_download_config(conn) |> should.be_ok()
+  list.each(
+    [
+      #("max_filesize", "not-a-size"),
+      #("max_filesize", "0G"),
+      #("bandwidth_limit", "-2M"),
+      #("download_timeout_minutes", "0"),
+      #("download_timeout_minutes", "eleven"),
+      #("rate_limit_delay_ms", "10001"),
+      #("audio_format", "unsupported"),
+      #("format", ""),
+    ],
+    fn(invalid) {
+      let fields =
+        custom_download_settings()
+        |> list.map(fn(pair) {
+          case pair.0 == invalid.0 {
+            True -> invalid
+            False -> pair
+          }
+        })
+      let response =
+        simulate.request(http.Post, "/settings")
+        |> simulate.form_body(fields)
+        |> handlers.update_settings(ctx)
+      response.status |> should.equal(400)
+      let page = simulate.read_body(response)
+      page
+      |> string.contains("Your settings have not changed")
+      |> should.be_true()
+      page
+      |> string.contains("Video Puller custom downloads")
+      |> should.be_true()
+      page |> string.contains(invalid.1) |> should.be_true()
+      repo.get_download_config(conn) |> should.equal(Ok(before))
+    },
+  )
+  cleanup_test_db(conn, "settings_validation")
+}
+
+pub fn open_folder_uses_saved_directory_and_reports_missing_path_test() {
+  let #(conn, ctx) = setup_test_db("folder_latest_config")
+  let path = "/tmp/video_puller_missing_folder_for_handler_test"
+  let _ = simplifile.delete_all([path])
+  repo.update_download_config(
+    conn,
+    ytdlp.DownloadConfig(..ytdlp.default_config(), output_directory: path),
+    1,
+  )
+  |> should.be_ok()
+  let response =
+    handlers.open_folder(simulate.request(http.Post, "/open-folder"), ctx)
+  response.status |> should.equal(400)
+  let page = simulate.read_body(response)
+  page |> string.contains(path) |> should.be_true()
+  page
+  |> string.contains("does not exist or cannot be read")
+  |> should.be_true()
+  cleanup_test_db(conn, "folder_latest_config")
+}
+
+pub fn jellyfin_manual_youtube_uses_saved_channels_and_explicit_start_test() {
+  let root = "/tmp/test_handlers_jellyfin_manual_youtube"
+  let _ = simplifile.delete_all([root])
+  simplifile.create_directory_all(root <> "/ytdl-sub") |> should.be_ok()
+  simplifile.write(root <> "/ytdl-sub/channels.txt", "") |> should.be_ok()
+  let previous =
+    list.map(["MEDIA_SERVER", "DATA_DIR"], fn(name) { #(name, envoy.get(name)) })
+  envoy.set("MEDIA_SERVER", "jellyfin")
+  envoy.set("DATA_DIR", root)
+  let #(conn, base_ctx) = setup_test_db("jellyfin_manual_youtube")
+  let manager = process.new_subject()
+  let ctx = middleware.Context(..base_ctx, subscription_manager: Some(manager))
+  subscription_repo.update_config(conn, SubscriptionConfig(False, 93, None), 1)
+  |> should.be_ok()
+  let request =
+    simulate.request(http.Post, "/jobs")
+    |> simulate.form_body([#("url", "https://www.youtube.com/@fixture")])
+  handlers.create_job(request, ctx)
+  |> response.get_header("location")
+  |> should.equal(Ok("/subscriptions?notice=channel-added"))
+  subscription_repo.get_config(conn)
+  |> should.equal(Ok(SubscriptionConfig(False, 93, None)))
+  process.receive(manager, 100)
+  |> should.equal(Ok(subscription_manager.ReloadChannels))
+  let started =
+    simulate.request(http.Post, "/jobs")
+    |> simulate.form_body([
+      #("url", "https://www.youtube.com/@fixture"),
+      #("start_downloads", "true"),
+    ])
+    |> handlers.create_job(ctx)
+  started
+  |> response.get_header("location")
+  |> should.equal(Ok("/subscriptions?notice=channel-started"))
+  subscription_repo.get_config(conn)
+  |> should.equal(Ok(SubscriptionConfig(True, 93, None)))
+  process.receive(manager, 100)
+  |> should.equal(
+    Ok(subscription_manager.UpdateConfig(SubscriptionConfig(True, 93, None))),
+  )
+  process.receive(manager, 100) |> should.equal(Ok(subscription_manager.Poll))
+  repo.list_jobs(conn, None) |> should.equal(Ok([]))
+  channel_import.read_desired_channels(root <> "/ytdl-sub/channels.txt")
+  |> should.be_ok()
+  |> list.length
+  |> should.equal(1)
+  let invalid_batch =
+    simulate.request(http.Post, "/jobs/batch")
+    |> simulate.form_body([
+      #("urls", "https://www.youtube.com/@must-not-be-added\nwrong"),
+      #("start_downloads", "true"),
+    ])
+    |> handlers.create_batch_jobs(ctx)
+  invalid_batch.status |> should.equal(400)
+  channel_import.read_desired_channels(root <> "/ytdl-sub/channels.txt")
+  |> should.be_ok()
+  |> list.length
+  |> should.equal(1)
+  process.receive(manager, 10) |> should.be_error()
+  list.each(previous, fn(saved) {
+    case saved.1 {
+      Ok(value) -> envoy.set(saved.0, value)
+      Error(_) -> envoy.unset(saved.0)
+    }
+  })
+  let _ = cleanup_test_db(conn, "jellyfin_manual_youtube")
+  let _ = simplifile.delete_all([root])
+  Nil
+}
+
+pub fn invalid_subscription_schedule_is_rejected_without_saving_test() {
+  let #(conn, ctx) = setup_test_db("subscription_schedule_validation")
+  let before = subscription_repo.get_config(conn) |> should.be_ok()
+  list.each(["0", "-1", "never"], fn(value) {
+    let response =
+      simulate.request(http.Post, "/subscriptions/settings")
+      |> simulate.form_body([
+        #("enabled", "true"),
+        #("poll_interval_minutes", value),
+      ])
+      |> handlers.update_subscription_config(ctx)
+    response.status |> should.equal(400)
+    subscription_repo.get_config(conn) |> should.equal(Ok(before))
+  })
+  cleanup_test_db(conn, "subscription_schedule_validation")
+}
+
+pub fn show_in_folder_reports_missing_file_with_history_recovery_test() {
+  let #(conn, ctx) = setup_test_db("show_missing_file")
+  let id = core_types.new_job_id("moved-video")
+  let path = "/tmp/video_puller_moved_file_fixture.mp4"
+  let _ = simplifile.delete(path)
+  repo.insert_job(conn, id, "https://example.com/moved-video", 1)
+  |> should.be_ok()
+  repo.update_status(conn, id, core_types.Completed, 2) |> should.be_ok()
+  repo.update_path(conn, id, path, 2) |> should.be_ok()
+  let response =
+    simulate.request(http.Post, "/show-in-folder")
+    |> simulate.form_body([#("path", path)])
+    |> handlers.show_in_folder(ctx)
+  response.status |> should.equal(404)
+  let page = simulate.read_body(response)
+  page
+  |> string.contains("no longer exists or cannot be accessed")
+  |> should.be_true()
+  page |> string.contains(path) |> should.be_true()
+  page |> string.contains("Return to download history") |> should.be_true()
+  page |> string.contains("https://example.com/moved-video") |> should.be_true()
+  repo.list_jobs(conn, None) |> should.be_ok() |> list.length |> should.equal(1)
+  cleanup_test_db(conn, "show_missing_file")
+}

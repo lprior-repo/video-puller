@@ -1,13 +1,15 @@
 """Exercise the shipped dashboard in Edge against the real Windows application.
 
 Only the two download commands are controlled fixtures. The bundled BEAM runtime,
-SQLite, HTTP handlers, scheduler, forms and browser scripts are real; no request
-is sent to YouTube. Screenshots capture the first run, saved list and mobile view.
+SQLite, HTTP handlers, scheduler, worker queue, forms and browser scripts are real;
+no request is sent to YouTube. Fixture files exercise reconciliation and completion,
+not media playback. Screenshots retain normal, error, populated and mobile views.
 """
 from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import struct
@@ -32,7 +34,7 @@ class DashboardBrowserTest(unittest.TestCase):
         self.package = Path(os.environ["VIDEO_PULLER_WINDOWS_PACKAGE"]).resolve()
         self.temporary = tempfile.TemporaryDirectory(prefix="VP browser acceptance ")
         self.root = Path(self.temporary.name)
-        self.state = self.root / "Private state"
+        self.state = self.root / "Private state Qu\u00e9bec \u6f22\u5b57"
         self.media = self.root / "Videos Qu\u00e9bec"
         self.library = self.media / "library"
         self.tools = self.root / "Fixture tools"
@@ -55,6 +57,33 @@ class DownloadFixture {
         Console.OutputEncoding = new UTF8Encoding(false);
         if (Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location) == "yt-dlp") {
             if (Array.IndexOf(args, "--version") >= 0) Console.WriteLine("browser-acceptance-fixture");
+            else if (Array.IndexOf(args, "--output") >= 0) {
+                // The worker, persistence and progress parsing are real. Only
+                // the external downloader is an offline, deterministic fixture.
+                string url = args[args.Length - 1];
+                Uri address = new Uri(url);
+                if (address.Host != "example.com") return 9;
+                string slug = address.AbsolutePath.Trim('/').Replace('/', '-');
+                string fixtures = Environment.GetEnvironmentVariable("VP_UI_FIXTURE_DIR");
+                File.WriteAllLines(Path.Combine(fixtures, slug + ".args"), args, new UTF8Encoding(false));
+                string failedOnce = Path.Combine(fixtures, slug + ".attempted");
+                if (slug == "retry-once" && !File.Exists(failedOnce)) {
+                    File.WriteAllText(failedOnce, "first attempt");
+                    Console.Error.WriteLine("Deliberate offline fixture failure for the Retry UI.");
+                    return 1;
+                }
+                Console.WriteLine("[download] 25.0% of 100.0MiB at 1.0MiB/s ETA 00:10");
+                Thread.Sleep(slug.Contains("slow") ? 10000 : 300);
+                string output = args[Array.IndexOf(args, "--output") + 1]
+                    .Replace("%(channel)s", "Acceptance")
+                    .Replace("%(title)s", slug)
+                    .Replace("%(upload_date>%Y-%m-%d)s", "2026-11-29")
+                    .Replace("%(ext)s", "mp4");
+                Directory.CreateDirectory(Path.GetDirectoryName(output));
+                File.WriteAllText(output, "Offline UI acceptance fixture; not downloaded media.");
+                Console.WriteLine("[download] 100.0% of 100.0MiB at 1.0MiB/s ETA 00:00");
+                Console.WriteLine(output);
+            }
             else {
                 using (SHA256 hash = SHA256.Create())
                     Console.WriteLine("UC" + BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(args[args.Length - 1]))).Replace("-", "").Substring(0, 22));
@@ -63,6 +92,10 @@ class DownloadFixture {
         } else {
             Console.WriteLine("Local browser acceptance fixture; no network access.");
             Thread.Sleep(3000);
+            if (File.Exists(Path.Combine(Environment.GetEnvironmentVariable("VP_UI_FIXTURE_DIR"), "fail-subscriptions"))) {
+                Console.Error.WriteLine("ERROR: Offline acceptance fixture failure. The saved media must remain available.");
+                return 1;
+            }
             Console.WriteLine("No new videos to download.");
         }
         return 0;
@@ -98,6 +131,7 @@ class DownloadFixture {
             SECRET_KEY="browser-acceptance-only-not-a-real-secret-key",
             PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
             VIDEO_PULLER_PROCESS_HELPER=str(self.package / "tools/vp-process.exe"),
+            VP_UI_FIXTURE_DIR=str(self.tools), POLL_INTERVAL_MS="1000",
         )
         self.log = open(self.root / "server.log", "wb")
         shell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -135,6 +169,33 @@ class DownloadFixture {
                 self.server.wait(timeout=10)
         self.log.close()
         self.temporary.cleanup()
+
+    def jobs(self):
+        with closing(sqlite3.connect(self.state / "video_eater.db", timeout=5)) as connection:
+            return connection.execute("SELECT id, url, status, path FROM video_jobs ORDER BY created_at, id").fetchall()
+
+    def wait_job(self, url, status, timeout=40):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rows = [row for row in self.jobs() if row[1] == url and row[2] == status]
+            if rows:
+                return rows[-1]
+            time.sleep(0.1)
+        self.fail(f"Job did not reach {status}: {self.jobs()}\n" +
+                  (self.root / "server.log").read_text(errors="replace")[-6000:])
+
+    def assert_mobile_layout(self, page, name):
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.screenshot(path=str(self.capture / (name + "-mobile.png")), full_page=True)
+        overflow = page.evaluate("""() => ({
+            width: document.documentElement.scrollWidth,
+            overflowing: Array.from(document.querySelectorAll('main *')).filter(element => {
+                const box = element.getBoundingClientRect();
+                return box.width > 0 && box.right > innerWidth + 1;
+            }).slice(0, 8).map(element => element.tagName + '.' + element.className)
+        })""")
+        self.assertLessEqual(overflow["width"], 391, f"{name}: {overflow}")
+        page.set_viewport_size({"width": 1440, "height": 1080})
 
     def test_first_run_forms_files_scheduler_and_navigation(self):
         from playwright.sync_api import expect, sync_playwright
@@ -196,7 +257,21 @@ class DownloadFixture {
                 page.get_by_role("button", name="Import subscriptions.txt", exact=True).click()
                 expect(page.get_by_role("alert")).to_contain_text("Line 2")
                 expect(page.locator("#subscription-file")).to_be_visible()
+                self.assertEqual(page.evaluate("document.activeElement.id"), "subscription-file")
                 self.assertEqual(page.request.get(self.url + "/subscriptions/export.txt").text(), before)
+
+                for invalid_bytes, expected_error in (
+                    (b"\xff\xfeN\x00o\x00t\x00e\x00p\x00a\x00d\x00", "UTF-8"),
+                    (b"#" + b"x" * 262144, "too large"),
+                ):
+                    page.locator("#subscription-file").set_input_files({
+                        "name": "subscriptions.txt", "mimeType": "text/plain", "buffer": invalid_bytes,
+                    })
+                    page.get_by_role("button", name="Import subscriptions.txt", exact=True).click()
+                    expect(page.get_by_role("alert")).to_contain_text(expected_error)
+                    expect(page.locator("#subscription-file")).to_be_visible()
+                    self.assertEqual(page.evaluate("document.activeElement.id"), "subscription-file")
+                    self.assertEqual(page.request.get(self.url + "/subscriptions/export.txt").text(), before)
 
                 page.locator("#subscription-file").set_input_files({
                     "name": "subscriptions.txt", "mimeType": "text/plain",
@@ -216,17 +291,63 @@ class DownloadFixture {
                 self.assertEqual(Path(event.value.path()).read_text(encoding="utf-8"), exported)
                 page.screenshot(path=str(self.capture / "dashboard-saved-subscriptions.png"), full_page=True)
 
+                # An existing custom interval must survive opening and saving
+                # the form; it must not silently become the first select option.
+                response = page.request.post(self.url + "/subscriptions/settings", form={
+                    "poll_interval_minutes": "93", "workers": "1", "days": "0", "skip_restricted": "true",
+                }, headers={"Origin": self.url})
+                self.assertEqual(response.status, 200)
+                page.goto(self.url + "/subscriptions")
+                page.locator(".setup-advanced > summary").click()
+                schedule = page.locator("form[action='/subscriptions/settings']")
+                expect(schedule.locator("[name='poll_interval_minutes']")).to_have_value("93")
+                schedule.locator("button[type='submit']").click()
+                expect(page.get_by_text("Settings saved", exact=True)).to_be_visible()
+                page.locator(".setup-advanced > summary").click()
+                expect(page.locator("[name='poll_interval_minutes']")).to_have_value("93")
+                expect(page.locator("[name='days']")).to_have_value("0")
+                page.screenshot(path=str(self.capture / "subscription-settings.png"), full_page=True)
+
+                # Model a file left by an interrupted downloader. The actual
+                # post-poll reconciliation must discover it and update the live
+                # library, without inserting a test-only database row.
+                sample = self.library / "First Qu\u00e9bec channel" / "Season 2026" / "acceptance.mp4"
+                sample.parent.mkdir(parents=True)
+                sample.write_bytes(b"Offline reconciliation fixture, not a network download.")
+                sample.with_suffix(".info.json").write_text(json.dumps({
+                    "id": "AbcDef12345", "title": "Offline acceptance video",
+                    "channel": "First Qu\u00e9bec channel", "channel_id": "UC" + "A" * 22,
+                    "upload_date": "20261129", "duration": 83,
+                    "webpage_url": "https://www.youtube.com/watch?v=AbcDef12345",
+                    "description": "A saved video recovered by the real library reconciler. Unicode: Qu\u00e9bec / \u6f22\u5b57.",
+                    "view_count": 1234,
+                }, ensure_ascii=False), encoding="utf-8")
+
                 page.get_by_role("button", name="Start automatic downloads", exact=True).click()
                 expect(page.locator("#subscription-live")).to_contain_text("Checking channels", timeout=20000)
                 page.get_by_role("button", name="Pause automatic checks", exact=True).click()
                 expect(page.locator("#subscription-live")).to_contain_text("future checks paused", timeout=10000)
                 expect(page.locator("#subscription-live")).to_contain_text("Automatic downloads are paused", timeout=30000)
                 self.assertFalse(page.request.get(self.url + "/health").json()["auto_download_enabled"])
+                expect(page.locator(".feed-title")).to_contain_text("Offline acceptance video", timeout=15000)
+                expect(page.locator(".feed-status")).to_have_text("Downloaded")
+                page.locator(".feed-description > summary").click()
+                expect(page.locator(".feed-description")).to_contain_text("real library reconciler")
+                expect(page.locator(".feed-source-link")).to_have_attribute("href", "https://www.youtube.com/watch?v=AbcDef12345")
+                page.screenshot(path=str(self.capture / "library-populated.png"), full_page=True)
                 page.get_by_role("button", name="Start automatic downloads", exact=True).click()
                 expect(page.get_by_role("button", name="Check now", exact=True)).to_be_enabled(timeout=30000)
+                (self.tools / "fail-subscriptions").write_text("Deliberate offline failure", encoding="utf-8")
                 page.get_by_role("button", name="Check now", exact=True).click()
                 expect(page.get_by_text("Channel check requested", exact=True)).to_be_visible()
                 page.get_by_role("button", name="Pause automatic checks", exact=True).click()
+                expect(page.locator("#subscription-live")).to_contain_text("Automatic downloads are paused", timeout=30000)
+                expect(page.locator(".setup-check-errors")).to_be_visible(timeout=10000)
+                page.locator(".setup-check-errors > summary").click()
+                expect(page.locator(".setup-check-errors")).to_contain_text("Offline acceptance fixture failure")
+                expect(page.locator(".feed-title")).to_contain_text("Offline acceptance video")
+                self.assertTrue(sample.is_file(), "A failed check must preserve existing media")
+                page.screenshot(path=str(self.capture / "library-check-error.png"), full_page=True)
 
                 for name in ("Download a video", "Download queue", "History", "Advanced settings", "Your library"):
                     with page.expect_navigation(wait_until="domcontentloaded") as navigation:
@@ -243,6 +364,184 @@ class DownloadFixture {
                     self.assertEqual(connection.execute("PRAGMA quick_check").fetchone(), ("ok",))
             except Exception:
                 page.screenshot(path=str(self.capture / "dashboard-failure.png"), full_page=True)
+                print((self.root / "server.log").read_text(errors="replace")[-12000:])
+                raise
+            finally:
+                context.close()
+                browser.close()
+
+    def test_settings_download_queue_history_retry_and_invalid_forms(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="msedge", headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1080})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.route("**/*", lambda route: route.continue_()
+                       if route.request.url.startswith(self.url + "/") else route.abort())
+            try:
+                # The settings page must persist its controls and apply them to
+                # a subsequently dispatched job, not merely repaint the form.
+                page.goto(self.url + "/settings", wait_until="networkidle")
+                output = self.media / "Other-site downloads Qu\u00e9bec"
+                output.mkdir(parents=True)
+                page.get_by_label("Output Directory", exact=True).fill(str(output))
+                page.get_by_label("Format Selection", exact=True).fill("best[height<=720]")
+                page.get_by_label("Max File Size", exact=True).fill("750M")
+                page.get_by_text("Audio Only Mode", exact=True).click()
+                expect(page.locator("#audio_only")).to_be_checked()
+                page.get_by_label("Audio Format", exact=True).select_option("opus")
+                page.get_by_text("Allow Playlists", exact=True).click()
+                expect(page.locator("#allow_playlist")).to_be_checked()
+                if page.locator("#use_channel_folders").is_checked():
+                    page.get_by_text("Organize by Channel", exact=True).click()
+                page.get_by_label("Download Timeout", exact=True).fill("11")
+                page.get_by_label("Rate Limit Delay", exact=True).fill("750")
+                page.get_by_label("Bandwidth Limit", exact=True).fill("2M")
+                page.get_by_role("button", name="Save Settings", exact=True).click()
+                expect(page.get_by_role("status")).to_contain_text("saved")
+                page.reload(wait_until="networkidle")
+                self.assertTrue(os.path.samefile(page.locator("#output_directory").input_value(), output))
+                expect(page.locator("#format")).to_have_value("best[height<=720]")
+                expect(page.locator("#max_filesize")).to_have_value("750M")
+                expect(page.locator("#audio_only")).to_be_checked()
+                expect(page.locator("#audio_format")).to_have_value("opus")
+                expect(page.locator("#allow_playlist")).to_be_checked()
+                expect(page.locator("#use_channel_folders")).not_to_be_checked()
+                expect(page.locator("#download_timeout_minutes")).to_have_value("11")
+                expect(page.locator("#rate_limit_delay_ms")).to_have_value("750")
+                expect(page.locator("#bandwidth_limit")).to_have_value("2M")
+                page.screenshot(path=str(self.capture / "settings-saved.png"), full_page=True)
+                self.assert_mobile_layout(page, "settings")
+
+                page.locator("#max_filesize").fill("not-a-size")
+                page.get_by_role("button", name="Save Settings", exact=True).click()
+                expect(page.get_by_role("alert")).to_be_visible()
+                expect(page.locator("#max_filesize")).to_have_value("not-a-size")
+                self.assertTrue(os.path.samefile(page.locator("#output_directory").input_value(), output))
+                page.screenshot(path=str(self.capture / "settings-validation.png"), full_page=True)
+                page.goto(self.url + "/settings")
+                expect(page.locator("#max_filesize")).to_have_value("750M")
+
+                page.goto(self.url + "/download", wait_until="networkidle")
+                self.assertTrue(os.path.samefile(page.locator(".download-dir-banner .path").inner_text().strip(), output))
+                # There must be no per-request options that the server ignores.
+                expect(page.locator("form[action='/jobs'] [name='quality']")).to_have_count(0)
+                single = page.locator("form[action='/jobs']")
+                reached_url = False
+                for _ in range(16):
+                    page.keyboard.press("Tab")
+                    if page.evaluate("document.activeElement.matches('form[action=\"/jobs\"] input[name=\"url\"]')"):
+                        reached_url = True
+                        break
+                self.assertTrue(reached_url, "The video URL field must be reachable with Tab")
+                page.keyboard.type("ftp://example.com/unsupported")
+                single.locator("button[type='submit']").click()
+                expect(page.get_by_role("alert")).to_be_visible()
+                expect(page.locator("form[action='/jobs'] input[name='url']")).to_have_value("ftp://example.com/unsupported")
+                self.assertEqual(self.jobs(), [])
+
+                page.locator("details:has(form[action='/jobs/batch']) > summary").click()
+                batch = page.locator("form[action='/jobs/batch']")
+                bad_batch = "https://example.com/must-not-be-queued\nnot a URL"
+                batch.locator("textarea[name='urls']").fill(bad_batch)
+                batch.locator("button[type='submit']").click()
+                expect(page.get_by_role("alert")).to_be_visible()
+                expect(page.locator("form[action='/jobs/batch'] textarea[name='urls']")).to_have_value(bad_batch)
+                expect(page.locator("form[action='/jobs/batch'] textarea[name='urls']")).to_be_visible()
+                self.assertEqual(self.jobs(), [])
+                page.screenshot(path=str(self.capture / "download-validation.png"), full_page=True)
+
+                success_url = "https://example.com/slow-success"
+                page.locator("form[action='/jobs'] input[name='url']").fill(success_url)
+                page.locator("form[action='/jobs'] button[type='submit']").click()
+                expect(page).to_have_url(self.url + "/queue")
+                expect(page.locator(".status-badge")).to_contain_text("Downloading", timeout=20000)
+                page.screenshot(path=str(self.capture / "queue-active.png"), full_page=True)
+                self.assert_mobile_layout(page, "queue-active")
+                # Automatic refresh must keep an active job visible, then show
+                # completion without asking the user to reload the queue.
+                expect(page.get_by_text("Queue is empty", exact=True)).to_be_visible(timeout=30000)
+                completed = self.wait_job(success_url, "completed")
+                self.assertTrue(Path(completed[3]).is_file())
+                self.assertTrue(Path(completed[3]).resolve().is_relative_to(output.resolve()))
+                arguments = (self.tools / "slow-success.args").read_text(encoding="utf-8").splitlines()
+                self.assertIn("--extract-audio", arguments)
+                self.assertEqual(arguments[arguments.index("--audio-format") + 1], "opus")
+                self.assertEqual(arguments[arguments.index("--max-filesize") + 1], "750M")
+                self.assertEqual(arguments[arguments.index("--limit-rate") + 1], "2M")
+                self.assertIn("--yes-playlist", arguments)
+                self.assertNotIn("%(channel)s/", arguments[arguments.index("--output") + 1])
+
+                page.goto(self.url + "/download")
+                retry_url = "https://example.com/retry-once"
+                page.locator("form[action='/jobs'] input[name='url']").fill(retry_url)
+                page.locator("form[action='/jobs'] button[type='submit']").click()
+                self.wait_job(retry_url, "failed")
+                page.goto(self.url + "/history", wait_until="networkidle")
+                expect(page.locator(".status-badge")).to_have_count(2)
+                page.get_by_role("link", name="Completed", exact=True).click()
+                expect(page.locator(".status-badge")).to_have_count(1)
+                expect(page.locator(".status-badge")).to_have_text("Completed")
+                expect(page.get_by_role("button", name="Show in Folder", exact=True)).to_be_visible()
+                self.assert_mobile_layout(page, "history-completed")
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=15000) as folder_action:
+                    page.get_by_role("button", name="Show in Folder", exact=True).click()
+                self.assertEqual(folder_action.value.status, 200)
+                page.get_by_role("link", name="Failed", exact=True).click()
+                expect(page.locator(".status-badge")).to_have_count(1)
+                expect(page.locator(".status-badge")).to_have_text("Failed")
+                page.screenshot(path=str(self.capture / "history-failed.png"), full_page=True)
+                page.get_by_role("button", name="Retry", exact=True).click()
+                expect(page).to_have_url(self.url + "/queue")
+                self.wait_job(retry_url, "completed")
+                page.goto(self.url + "/history?filter=completed")
+                expect(page.locator(".status-badge")).to_have_count(2)
+                page.get_by_role("link", name="All", exact=True).click()
+                expect(page.locator(".status-badge")).to_have_count(3)
+
+                # A valid batch really queues both entries, and all entries can
+                # be found in history after the real worker processes them.
+                page.goto(self.url + "/download")
+                page.locator("details:has(form[action='/jobs/batch']) > summary").click()
+                page.locator("form[action='/jobs/batch'] textarea[name='urls']").fill(
+                    "https://example.com/batch-one\nhttps://example.com/batch-two")
+                page.locator("form[action='/jobs/batch'] button[type='submit']").click()
+                expect(page).to_have_url(self.url + "/queue")
+                self.wait_job("https://example.com/batch-one", "completed")
+                self.wait_job("https://example.com/batch-two", "completed")
+
+                page.goto(self.url + "/download")
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=15000) as folder_action:
+                    page.get_by_role("button", name="Open Folder", exact=True).click()
+                self.assertEqual(folder_action.value.status, 200)
+
+                # A manual YouTube request uses the same saved list and its
+                # visible start choice; it never creates a competing worker job.
+                job_count = len(self.jobs())
+                page.goto(self.url + "/download")
+                page.locator("form[action='/jobs'] input[name='url']").fill("https://www.youtube.com/watch?v=AbcDef12345")
+                page.locator("form[action='/jobs'] input[name='start_downloads']").uncheck()
+                page.locator("form[action='/jobs'] button[type='submit']").click()
+                expect(page).to_have_url(re.compile(re.escape(self.url) + "/subscriptions"))
+                self.assertIn("AbcDef12345", page.request.get(self.url + "/subscriptions/export.txt").text())
+                self.assertFalse(page.request.get(self.url + "/health").json()["auto_download_enabled"])
+                self.assertEqual(len(self.jobs()), job_count)
+                page.goto(self.url + "/download")
+                page.locator("form[action='/jobs'] input[name='url']").fill("https://www.youtube.com/watch?v=ZyxWvu98765")
+                page.locator("form[action='/jobs'] input[name='start_downloads']").check()
+                page.locator("form[action='/jobs'] button[type='submit']").click()
+                expect(page.locator("#subscription-live")).to_contain_text("Checking channels", timeout=20000)
+                page.get_by_role("button", name="Pause automatic checks", exact=True).click()
+                self.assertEqual(len(self.jobs()), job_count)
+                page.goto(self.url + "/download")
+                page.screenshot(path=str(self.capture / "download-page.png"), full_page=True)
+                self.assert_mobile_layout(page, "download")
+                self.assertEqual(errors, [], "Browser JavaScript errors")
+            except Exception:
+                page.screenshot(path=str(self.capture / "other-pages-failure.png"), full_page=True)
                 print((self.root / "server.log").read_text(errors="replace")[-12000:])
                 raise
             finally:
