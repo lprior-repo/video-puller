@@ -515,11 +515,55 @@ internal static class NativeDesktop
 
     internal static void CloseOwnedDialogs(IntPtr owner)
     {
-        EnumThreadWindows(GetCurrentThreadId(), delegate(IntPtr window, IntPtr parameter)
+        uint thread = GetCurrentThreadId();
+        List<KeyValuePair<IntPtr, int>> dialogs = new List<KeyValuePair<IntPtr, int>>();
+        EnumThreadWindows(thread, delegate(IntPtr window, IntPtr parameter)
         {
-            if (GetWindow(window, 4) == owner) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            int depth = OwnedDepth(window, owner);
+            if (depth > 0) dialogs.Add(new KeyValuePair<IntPtr, int>(window, depth));
             return true;
         }, IntPtr.Zero);
+        dialogs.Sort(delegate(KeyValuePair<IntPtr, int> left, KeyValuePair<IntPtr, int> right)
+            { return right.Value.CompareTo(left.Value); });
+        foreach (KeyValuePair<IntPtr, int> dialog in dialogs)
+        {
+            uint process;
+            IntPtr window = dialog.Key;
+            StringBuilder kind = new StringBuilder(32);
+            if (GetWindowThreadProcessId(window, out process) != thread || OwnedDepth(window, owner) == 0 ||
+                !IsWindowVisible(window) || !IsWindowEnabled(window)) continue;
+            GetClassName(window, kind, kind.Capacity);
+            if (kind.ToString() != "#32770") continue;
+
+            // An overwrite confirmation belongs to the Save dialog, not the
+            // panel. Decline it first; a later pass cancels the reenabled Save
+            // dialog. Never invoke OK/Save/Yes while shutting down.
+            bool canceled = false;
+            foreach (int id in new int[] { 2, 7 }) // IDCANCEL, IDNO
+            {
+                IntPtr button = GetDlgItem(window, id);
+                if (button == IntPtr.Zero || GetParent(button) != window ||
+                    !IsWindowVisible(button) || !IsWindowEnabled(button)) continue;
+                kind.Length = 0;
+                GetClassName(button, kind, kind.Capacity);
+                if (!String.Equals(kind.ToString(), "Button", StringComparison.OrdinalIgnoreCase)) continue;
+                canceled = PostMessage(window, 0x0111, new IntPtr(id), button); // WM_COMMAND / BN_CLICKED
+                if (canceled) break;
+            }
+            if (!canceled) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+        }
+    }
+
+    private static int OwnedDepth(IntPtr window, IntPtr owner)
+    {
+        if (window == owner) return 0;
+        for (int depth = 1; depth <= 32; depth++)
+        {
+            window = GetWindow(window, 4); // GW_OWNER, not a child-control relationship
+            if (window == IntPtr.Zero) return 0;
+            if (window == owner) return depth;
+        }
+        return 0;
     }
 
     internal static int OwnedListener(Installation installation)
@@ -630,6 +674,12 @@ internal static class NativeDesktop
     private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumThreadWindows(uint thread, WindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int maximum);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
 }
 
@@ -745,7 +795,6 @@ internal sealed class DesktopContext : ApplicationContext
         {
             quitting = true;
             if (starting != null) starting.Cancel();
-            NativeDesktop.CloseOwnedDialogs(panel.Handle);
         }
         busy = true;
         operation = StopCore(operation, quit);
@@ -755,7 +804,27 @@ internal sealed class DesktopContext : ApplicationContext
     {
         try
         {
-            if (previous != null && !previous.IsCompleted) { try { await previous; } catch (Exception) { } }
+            if (previous != null && !previous.IsCompleted)
+            {
+                if (quit)
+                {
+                    Stopwatch cancellation = Stopwatch.StartNew();
+                    while (!previous.IsCompleted && cancellation.ElapsedMilliseconds < 7000)
+                    {
+                        NativeDesktop.CloseOwnedDialogs(panel.Handle);
+                        await Task.WhenAny(previous, Task.Delay(100));
+                    }
+                    if (!previous.IsCompleted)
+                    {
+                        // Keep the original operation available for a later
+                        // Quit attempt; the timed-out Stop task must not replace
+                        // a still-open dialog's lifetime.
+                        operation = previous;
+                        throw new InvalidOperationException("Close the open file window, then choose Quit again.");
+                    }
+                }
+                try { await previous; } catch (Exception) { }
+            }
             SetState("Stopping…", "Finishing this session. Your library and subscriptions are kept.", false, true, "stopping");
             await Task.Run(delegate { server.Stop(); });
             SetState("Stopped", "Start Video Puller whenever you're ready. Your library is safe.", false, false, "stopped");

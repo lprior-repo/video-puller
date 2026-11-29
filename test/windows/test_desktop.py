@@ -188,6 +188,29 @@ class WindowsDesktopTests(unittest.TestCase):
         window_ui.click_button(panel, "Subscriptions file…")
         return window_ui.wait_window({self.process.pid}, lambda item: item.title == "Save your subscriptions file")
 
+    def open_overwrite_confirmation(self, dialog, destination, capture_name):
+        self.assertTrue(destination.is_file())
+        window_ui.set_file_name(dialog, destination)
+        window_ui.click_button(dialog, "Save")
+
+        def matches(window):
+            if window.class_name != "#32770" or not window_ui.owned_by(window, dialog):
+                return False
+            buttons = {child.control_id for child in window_ui.children(window)
+                       if child.visible and child.enabled and child.class_name.casefold() == "button"}
+            return {6, 7} <= buttons  # IDYES / IDNO, independent of shell filename rendering
+
+        try:
+            confirmation = window_ui.wait_window({self.process.pid}, matches)
+        except AssertionError as error:
+            self.fail(str(error) + "\n" + self.capture_owned_windows(capture_name + "-failure"))
+        # Some common-dialog text is owner-drawn or hides .txt. The exact input
+        # path was verified above; ownership and native Yes/No IDs identify the
+        # confirmation, and the file bytes below verify the application guard.
+        self.capture_owned_windows(capture_name)
+        window_ui.capture_window(confirmation, self.capture / (capture_name + "-prompt.png"))
+        return confirmation
+
     def save_subscriptions_copy(self, panel, destination, capture_name):
         with self.http.open(self.url + "/subscriptions/export.txt", timeout=5) as response:
             expected = response.read().decode("utf-8")
@@ -315,13 +338,10 @@ class WindowsDesktopTests(unittest.TestCase):
         self.capture_descendants()
         protected = self.state / "ytdl-sub/channels.txt"
         original = protected.read_bytes()
-        window_ui.set_file_name(dialog, protected)
-        window_ui.click_button(dialog, "Save")
-        confirmation = window_ui.wait_window({self.process.pid}, lambda item:
-            any(child.visible and child.enabled and child.title.replace("&", "") == "Yes"
-                for child in window_ui.children(item)))
-        self.assertTrue(any("channels.txt" in child.title for child in window_ui.children(confirmation)))
-        window_ui.click_button(confirmation, "Yes")
+        confirmation = self.open_overwrite_confirmation(dialog, protected, "subscriptions-private-overwrite")
+        window_ui.invoke_dialog_button(confirmation, "Yes")
+        self.wait_for(lambda: not window_ui.exists(confirmation), "The overwrite confirmation did not close",
+                      timeout=10, capture_name="subscriptions-private-overwrite-dismissal-failure")
 
         def rejected_but_ready():
             controls = window_ui.children(panel)
@@ -330,7 +350,8 @@ class WindowsDesktopTests(unittest.TestCase):
                     and all(any(item.title == title and item.enabled for item in controls)
                             for title in ("Stop", "Open Video Puller", "Subscriptions file…")))
 
-        self.wait_for(rejected_but_ready, "A rejected private path did not keep healthy server controls available")
+        self.wait_for(rejected_but_ready, "A rejected private path did not keep healthy server controls available",
+                      capture_name="subscriptions-private-path-failure")
         self.assertEqual(protected.read_bytes(), original, "The authoritative channels file was overwritten")
         self.assertEqual(self.health()["status"], "ok")
         self.assertFalse((self.capture / "error.png").exists(), "A file error was presented as server failure")
@@ -344,6 +365,27 @@ class WindowsDesktopTests(unittest.TestCase):
         self.assertEqual(protected.read_bytes(), original)
         self.quit()
         self.assert_handles_stopped()
+
+    def test_quit_cancels_nested_overwrite_without_writing(self):
+        self.launch()
+        panel = self.wait_ready()
+        handles = self.capture_descendants()
+        copies = self.base / "Editable copies"
+        copies.mkdir(exist_ok=True)
+        destination = copies / "keep existing Québec 漢字.txt"
+        original = "Keep this existing editable copy unchanged. Québec 漢字\n".encode("utf-8")
+        destination.write_bytes(original)
+        dialog = self.open_subscriptions_dialog(panel)
+        confirmation = self.open_overwrite_confirmation(dialog, destination, "quit-nested-overwrite")
+        try:
+            self.quit()
+        except (AssertionError, subprocess.TimeoutExpired) as error:
+            self.fail(str(error) + "\n" + self.capture_owned_windows("quit-nested-overwrite-failure"))
+        self.assertFalse(window_ui.exists(confirmation), "Quit left the overwrite prompt open")
+        self.assertFalse(window_ui.exists(dialog), "Quit left the Save dialog open")
+        self.assertEqual(destination.read_bytes(), original, "Quit confirmed an overwrite instead of canceling it")
+        self.assert_handles_stopped(handles)
+        self.assertIsNone(self.health())
 
     def test_foreign_health_endpoint_is_rejected_and_never_stopped(self):
         class ForeignApp(BaseHTTPRequestHandler):

@@ -36,6 +36,8 @@ if os.name == "nt":
     user.GetDlgCtrlID.restype = ctypes.c_int
     user.GetParent.argtypes = [wintypes.HWND]
     user.GetParent.restype = wintypes.HWND
+    user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetWindow.restype = wintypes.HWND
     user.IsWindow.argtypes = [wintypes.HWND]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
     user.IsWindowEnabled.argtypes = [wintypes.HWND]
@@ -70,6 +72,7 @@ class Window:
     visible: bool
     enabled: bool
     control_id: int = 0
+    owner_handle: int = 0
 
 
 class ProcessEntry(ctypes.Structure):
@@ -125,11 +128,25 @@ def _describe(handle):
     user.GetClassNameW(handle, kind, len(kind))
     return Window(handle, _pid(handle), title.value, kind.value,
                   bool(user.IsWindowVisible(handle)), bool(user.IsWindowEnabled(handle)),
-                  user.GetDlgCtrlID(handle))
+                  user.GetDlgCtrlID(handle), user.GetWindow(handle, 4) or 0)
 
 
 def exists(window):
     return bool(user.IsWindow(window.handle)) and _pid(window.handle) == window.pid
+
+
+def owned_by(window, owner):
+    """Check a bounded, same-process top-level ownership chain from live HWNDs."""
+    if window.pid != owner.pid or not exists(window) or not exists(owner):
+        return False
+    current = window.handle
+    for _ in range(32):
+        current = user.GetWindow(current, 4)  # GW_OWNER
+        if not current or _pid(current) != owner.pid:
+            return False
+        if current == owner.handle:
+            return True
+    return False
 
 
 def windows(process_ids, visible_only=True):
