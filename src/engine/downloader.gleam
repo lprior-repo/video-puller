@@ -16,6 +16,7 @@ import gleam/option.{type Option}
 import gleam/otp/actor
 import gleam/result
 import gleam/string
+import infra/platform
 import simplifile
 
 /// Actor state for the downloader
@@ -66,6 +67,7 @@ fn collect_output_lines(
 fn find_reported_file(lines: List(String)) -> Result(String, Nil) {
   lines
   |> list.map(string.trim)
+  |> list.map(platform.normalize_path)
   |> list.find(fn(path) {
     case simplifile.is_file(path) {
       Ok(True) -> True
@@ -101,26 +103,12 @@ fn generate_nfo_sidecar(video_path: String) -> Nil {
 
 /// Get the directory portion of a path.
 fn get_parent_directory(path: String) -> String {
-  let parts =
-    path
-    |> string.split("/")
-    |> list.reverse
-    |> list.drop(1)
-    |> list.reverse
-
-  case string.join(parts, "/") {
-    "" -> "."
-    directory -> directory
-  }
+  platform.dirname(path)
 }
 
 /// Get basename of a file path without its final extension.
 fn get_basename_without_ext(path: String) -> String {
-  let parts = string.split(path, "/")
-  let filename = case list.last(parts) {
-    Ok(f) -> f
-    Error(_) -> path
-  }
+  let filename = platform.basename(path)
   let extension_parts = string.split(filename, ".") |> list.reverse
   case extension_parts {
     [_extension, ..rest] -> string.join(list.reverse(rest), ".")

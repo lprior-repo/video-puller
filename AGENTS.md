@@ -40,17 +40,19 @@ tracks from many translated audio languages and can exhaust the poll deadline.
   missing channels into `channels.txt` as `Channel Title = URL` (the CSV is
   parsed quote-aware, rows without a YouTube channel URL are rejected and
   reported), then renames the CSV to `subscriptions.csv.imported`.
-- **Generated config**: `${DATA_DIR}/ytdl-sub/subscriptions.yaml` uses
-  ytdl-sub's `Plex TV Show by Date` preset with `enable_resolution_assert:
-  False`. Plex-style metadata comes from that preset: `poster.jpg` +
+- **Generated config**: `${DATA_DIR}/ytdl-sub/subscriptions.yaml` selects
+  ytdl-sub's `Plex TV Show by Date` preset by default, or `Jellyfin TV Show by Date`
+  when `MEDIA_SERVER=jellyfin`, with `enable_resolution_assert: False`.
+  Media metadata comes from the selected preset: `poster.jpg` +
   `fanart.jpg` at the show root, an episode `-thumb.jpg` beside each video,
   mp4/h264 conversion, Plex-safe title sanitization, embedded video tags
   (`title`, `date`, `genre`, `synopsis`, `show`) and chapters where the source
-  has them. No NFO sidecars — Plex does not consume NFO (that is
-  Jellyfin/Emby/Kodi territory; only the Jellyfin preset chain adds them).
-- **Library layout**: `${DATA_DIR}/library/<Channel>/Season <Year>/` with the
+  has them. The Jellyfin preset also writes NFO sidecars; the Plex preset does not.
+- **Library layout**: `${LIBRARY_DIR}/<Channel>/Season <Year>/`, defaulting to
+  `${DATA_DIR}/library`, with the
   per-show archive `.ytdl-sub-<Label>-download-archive.json` inside the show
-  directory.
+  directory. `WORK_DIR` can place temporary downloads on the media volume while
+  `DATA_DIR` keeps the database, global history and configuration private.
 - **Polling**: DB-backed config (`poll_interval_minutes`); manual trigger is
   `POST /subscriptions/poll` ("Refresh Now" on `/subscriptions`);
   `POLL_TIMEOUT_MINUTES` (default 360) caps one poll.

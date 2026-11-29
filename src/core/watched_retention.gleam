@@ -6,6 +6,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import infra/platform
 import infra/plex
 import simplifile
 
@@ -35,6 +36,7 @@ pub fn prune(
   watched_paths: List(String),
   remember: fn(String) -> Result(Nil, String),
 ) -> Result(WatchedSummary, String) {
+  let watched_paths = list.map(watched_paths, platform.path_key)
   case real_directory(layout.library_dir) {
     False -> Ok(WatchedSummary([], []))
     True -> {
@@ -95,7 +97,7 @@ fn watched_season_candidates(
           let path = season <> "/" <> name
           is_media_file(name)
           && real_file(path)
-          && list.contains(watched_paths, path)
+          && list.contains(watched_paths, platform.path_key(path))
         })
         |> list.map(fn(name) { season <> "/" <> name }),
       )
@@ -224,16 +226,11 @@ fn drop_media_extension(filename: String) -> String {
 }
 
 fn basename(path: String) -> String {
-  path |> string.split("/") |> list.reverse |> list.first |> result.unwrap(path)
+  platform.basename(path)
 }
 
 fn parent_path(path: String) -> String {
-  path
-  |> string.split("/")
-  |> list.reverse
-  |> list.drop(1)
-  |> list.reverse
-  |> string.join("/")
+  platform.dirname(path)
 }
 
 fn stable_youtube_id(video_id: String, url: String) -> Bool {

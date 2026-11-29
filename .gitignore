@@ -2,6 +2,7 @@
 *.beam
 *.ez
 /build
+/dist/
 erl_crash.dump
 
 # Editor and IDE

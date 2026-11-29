@@ -5,6 +5,7 @@
 import domain/core_types.{
   type VideoStatus, Completed, Downloading, Failed, Pending, job_id_to_string,
 }
+import domain/media_server
 import domain/subscription_types.{
   type SeenVideo, type SubscriptionConfig, type SubscriptionStatus,
 }
@@ -16,6 +17,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import infra/jellyfin
 import lustre/attribute.{attribute, class, href, name, placeholder, type_}
 import lustre/element.{type Element, text}
 import lustre/element/html.{
@@ -1045,7 +1047,7 @@ pub fn settings_page(
               ],
             ),
             div([class("setting-description")], [
-              text("Create subfolders for each channel (Plex TV show style)"),
+              text("Create subfolders for each channel"),
             ]),
           ]),
           div([class("toggle-container")], [
@@ -1421,7 +1423,9 @@ pub fn subscriptions_page(
             ]),
             p([class("text-sm text-gray-400 mt-2")], [
               text(
-                "Subscription channels are listed in channels.txt beside that folder - one public YouTube channel, playlist or video URL per line, optionally as \"Label = URL\" to name the Plex show. Drop a Google Takeout subscriptions.csv there to import channels without signing in. The upload age limit applies to both poll passes; 0 allows all available history. Independent channels run in parallel up to the configured worker count. Downloads use anonymous requests unless a local YouTube session is configured.",
+                "Add public YouTube channels, playlists or video URLs below, or import your Google Takeout subscriptions. Each channel becomes a show in "
+                <> media_server_name()
+                <> ". The upload age limit applies to both poll passes; 0 allows all available history. Independent channels run in parallel up to the configured worker count. Downloads use anonymous requests unless a local YouTube session is configured.",
               ),
             ]),
             channel_add_form(),
@@ -1435,7 +1439,12 @@ pub fn subscriptions_page(
                       attribute("target", "_blank"),
                       attribute("rel", "noopener noreferrer"),
                     ],
-                    [text("Open YouTube library in Plex")],
+                    [
+                      text(case media_server.from_env() {
+                        Ok(media_server.Jellyfin) -> "Open Jellyfin"
+                        _ -> "Open YouTube library in Plex"
+                      }),
+                    ],
                   ),
                 ])
               None -> div([], [])
@@ -1465,13 +1474,34 @@ pub fn subscriptions_page(
         ),
       ]),
       p([], [
-        text(
-          "Watched-video cleanup runs from the configured Plex library during reconciliation. Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again.",
-        ),
+        text(watched_cleanup_note()),
       ]),
     ]),
     script([], subscription_live_refresh_script()),
   ])
+}
+
+fn media_server_name() -> String {
+  case media_server.from_env() {
+    Ok(media_server.Plex) -> "Plex"
+    Ok(media_server.Jellyfin) -> "Jellyfin"
+    Error(_) -> "your media server"
+  }
+}
+
+fn watched_cleanup_note() -> String {
+  let behavior = case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      case jellyfin.delete_watched_enabled() {
+        False -> "Automatic watched-video deletion is off."
+        True ->
+          "Watched videos for your configured Jellyfin user are deleted during reconciliation. Active playback and in-progress videos are protected."
+      }
+    _ ->
+      "Watched-video cleanup runs from the configured Plex library during reconciliation."
+  }
+  behavior
+  <> " Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again."
 }
 
 fn channel_import_form() -> Element(a) {

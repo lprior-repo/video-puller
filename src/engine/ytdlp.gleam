@@ -8,6 +8,7 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import infra/platform
 
 /// Common arguments needed for YouTube JS challenge solving
 /// These are required for yt-dlp to work reliably with YouTube as of late 2025
@@ -29,14 +30,18 @@ pub fn resolve_output_directory(
   config: DownloadConfig,
   data_root: String,
 ) -> DownloadConfig {
-  case string.starts_with(config.output_directory, "/") {
-    True -> config
+  let output = platform.normalize_path(config.output_directory)
+  case platform.is_absolute(output) {
+    True -> DownloadConfig(..config, output_directory: output)
     False -> {
-      let relative = case string.starts_with(config.output_directory, "./") {
-        True -> string.drop_start(config.output_directory, 2)
-        False -> config.output_directory
+      let relative = case string.starts_with(output, "./") {
+        True -> string.drop_start(output, 2)
+        False -> output
       }
-      DownloadConfig(..config, output_directory: data_root <> "/" <> relative)
+      DownloadConfig(
+        ..config,
+        output_directory: platform.join(data_root, relative),
+      )
     }
   }
 }

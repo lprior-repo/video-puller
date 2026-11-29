@@ -4,6 +4,7 @@
 /// Handlers interact with the database through the context.
 import core/subscription_manager
 import domain/core_types.{Completed, Failed}
+import domain/media_server
 import domain/subscription_types.{
   type SeenVideo, type SubscriptionStatus, SeenVideo,
 }
@@ -28,6 +29,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import infra/db
+import infra/jellyfin
+import infra/platform
 import infra/repo
 import infra/subscription_repo
 import lustre/attribute.{class}
@@ -552,6 +555,16 @@ pub fn open_folder(req: Request, ctx: Context) -> Response {
 
 /// Open a directory in the file manager based on platform
 fn open_directory(directory: String) -> Result(Nil, Nil) {
+  case platform.is_windows() {
+    True -> {
+      let _ = run_command("explorer.exe", [platform.normalize_path(directory)])
+      Ok(Nil)
+    }
+    False -> open_unix_directory(directory)
+  }
+}
+
+fn open_unix_directory(directory: String) -> Result(Nil, Nil) {
   // Detect platform using uname
   let platform_result =
     run_command("uname", ["-s"])
@@ -606,6 +619,16 @@ pub fn show_in_folder(req: Request, _ctx: Context) -> Response {
 
 /// Open file manager with the file selected based on platform
 fn open_file_manager(file_path: String) -> Result(Nil, Nil) {
+  case platform.is_windows() {
+    True -> {
+      let _ = run_command("explorer.exe", [platform.dirname(file_path)])
+      Ok(Nil)
+    }
+    False -> open_unix_file_manager(file_path)
+  }
+}
+
+fn open_unix_file_manager(file_path: String) -> Result(Nil, Nil) {
   // Detect platform using uname
   let platform_result =
     run_command("uname", ["-s"])
@@ -647,17 +670,7 @@ fn run_command(cmd: String, args: List(String)) -> Result(String, Nil) {
 
 /// Get parent directory from a file path
 pub fn get_parent_directory(path: String) -> String {
-  // Split path by / and remove last component
-  let parts = string.split(path, "/")
-  let parent_parts = case list.reverse(parts) {
-    [_last, ..rest] -> list.reverse(rest)
-    [] -> []
-  }
-
-  case parent_parts {
-    [] -> "."
-    _ -> string.join(parent_parts, "/")
-  }
+  platform.dirname(path)
 }
 
 /// About page content
@@ -1081,6 +1094,15 @@ fn get_ytdlp_version() -> String {
 }
 
 fn plex_library_url() -> Option(String) {
+  case media_server.from_env() {
+    Ok(media_server.Plex) -> configured_plex_library_url()
+    Ok(media_server.Jellyfin) ->
+      jellyfin.web_url(envoy.get("JELLYFIN_URL") |> result.unwrap(""))
+    Error(_) -> None
+  }
+}
+
+fn configured_plex_library_url() -> Option(String) {
   case envoy.get("PLEX_URL") {
     Ok(base_url) ->
       plex_library_url_for(

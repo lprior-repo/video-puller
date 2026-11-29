@@ -73,7 +73,7 @@ pub fn get_parent_directory_simple_test() {
 
 pub fn get_parent_directory_root_test() {
   handlers.get_parent_directory("/file.mp4")
-  |> should.equal("")
+  |> should.equal("/")
 }
 
 pub fn get_parent_directory_nested_test() {

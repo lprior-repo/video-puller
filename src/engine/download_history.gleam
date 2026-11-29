@@ -4,6 +4,7 @@
 /// ytdl-sub's own per-show mapping archives are preserved separately and are
 /// imported during refresh so prior downloads remain known across relabels.
 import engine/media_info
+import envoy
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
@@ -11,6 +12,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import infra/platform
 import simplifile
 
 /// Record a successfully completed YouTube video before its media is removed.
@@ -105,10 +107,7 @@ fn valid_archive_line(line: String) -> Bool {
 
 fn mapping_ids(data_root: String) -> Result(List(String), String) {
   use roots <- result.try(
-    list.try_map(
-      [data_root <> "/library", data_root <> "/retired-library"],
-      fn(path) { walk_mappings(path, 0) },
-    ),
+    list.try_map(library_roots(data_root), fn(path) { walk_mappings(path, 0) }),
   )
   Ok(list.flatten(roots) |> list.unique)
 }
@@ -174,8 +173,8 @@ fn mapping_decoder() -> decode.Decoder(String) {
 }
 
 fn completed_media_ids(data_root: String) -> List(String) {
-  let library_dir = data_root <> "/library"
-  walk_media(library_dir, 0)
+  library_roots(data_root)
+  |> list.flat_map(fn(path) { walk_media(path, 0) })
   |> list.filter_map(fn(path) {
     case media_info.read(path, data_root <> "/cache/video-metadata") {
       Some(metadata) ->
@@ -191,6 +190,14 @@ fn completed_media_ids(data_root: String) -> List(String) {
     }
   })
   |> list.unique
+}
+
+fn library_roots(data_root: String) -> List(String) {
+  let library = case envoy.get("LIBRARY_DIR") {
+    Ok(path) if path != "" -> platform.absolute_path(path)
+    _ -> data_root <> "/library"
+  }
+  [library, platform.join(platform.dirname(library), "retired-library")]
 }
 
 fn walk_media(directory: String, depth: Int) -> List(String) {
@@ -239,17 +246,7 @@ fn ensure_cache(data_root: String) -> Result(Nil, String) {
 }
 
 fn ensure_parent(path: String) -> Result(Nil, String) {
-  let parent =
-    string.split(path, "/")
-    |> list.reverse
-    |> list.drop(1)
-    |> list.reverse
-    |> string.join("/")
-  let parent = case string.starts_with(path, "/") {
-    True -> "/" <> parent
-    False -> parent
-  }
-  simplifile.create_directory_all(parent)
+  simplifile.create_directory_all(platform.dirname(path))
   |> result.map_error(fn(_) { "cannot create archive snapshot directory" })
 }
 

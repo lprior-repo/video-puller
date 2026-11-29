@@ -1,6 +1,30 @@
 # video_puller
 
-A Gleam project scaffold with comprehensive tooling for modern development workflows.
+A self-hosted YouTube download manager built with Gleam and Erlang/OTP. It uses
+ytdl-sub for channel subscriptions and yt-dlp for individual downloads, with
+durable download history and media-server integration.
+
+## Windows and Jellyfin
+
+The `windows-jellyfin` branch adds a native **Windows x64** package for a personal
+Jellyfin server. Start with the [Windows installation and Jellyfin walkthrough](docs/WINDOWS.md).
+The package includes Erlang, ytdl-sub, yt-dlp, FFmpeg and Deno; users do not need
+Docker, WSL, Python or a development toolchain. Jellyfin is installed separately.
+
+The downloader administration UI listens on `127.0.0.1:8080`. Jellyfin serves the
+downloaded library to your TVs and other devices. The installer starts with an
+empty channel list and keeps private state separate from media. Starting at
+Windows sign-in is optional. API-backed watched-video deletion requires an
+explicit opt-in.
+
+The **Windows package** GitHub Actions workflow builds and tests the actual
+Windows runtime, SQLite NIF, process cleanup, installation and restart behavior.
+Download its package artifact only from a successful run for the commit you
+intend to install. Linux checks alone do not validate a Windows package.
+
+Existing Plex configurations remain the default for source installations;
+the Windows launcher selects Jellyfin. The full existing source and commit
+history are retained.
 
 [![Package Version](https://img.shields.io/hexpm/v/video_puller)](https://hex.pm/packages/video_puller)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-ffaff3)](https://hexdocs.pm/video_puller/)

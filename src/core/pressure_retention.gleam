@@ -10,6 +10,7 @@ import gleam/option.{None, Some}
 import gleam/order
 import gleam/result
 import gleam/string
+import infra/platform
 import infra/plex
 import simplifile
 
@@ -41,7 +42,11 @@ pub fn cleanup(layout: ytdl_sub.Layout) -> Result(List(String), String) {
         fn(path) {
           use _ <- result.try(storage_guard.check_volume())
           use latest <- result.try(protected_paths())
-          Ok(!list.contains(latest, path))
+          Ok(
+            !list.any(latest, fn(protected) {
+              platform.path_key(protected) == platform.path_key(path)
+            }),
+          )
         },
       )
     }
@@ -64,10 +69,13 @@ pub fn prune(
   enough_space: fn() -> Result(Bool, String),
   can_delete: fn(String) -> Result(Bool, String),
 ) -> Result(List(String), String) {
+  let protected = list.map(protected, platform.path_key)
   use candidates <- result.try(candidates(layout))
   let candidates =
     candidates
-    |> list.filter(fn(item) { !list.contains(protected, item.path) })
+    |> list.filter(fn(item) {
+      !list.contains(protected, platform.path_key(item.path))
+    })
     |> list.sort(fn(a, b) {
       case int.compare(a.published_at, b.published_at) {
         order.Eq -> string.compare(a.path, b.path)

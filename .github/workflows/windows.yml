@@ -1,0 +1,61 @@
+name: Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-jellyfin]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read toolchain pins
+        id: toolchain
+        shell: pwsh
+        run: |
+          $pins = Get-Content mise.toml -Raw
+          "erlang=$([regex]::Match($pins, '(?m)^erlang = "([^"]+)"').Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          "gleam=$([regex]::Match($pins, '(?m)^gleam = "([^"]+)"').Groups[1].Value)" >> $env:GITHUB_OUTPUT
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ steps.toolchain.outputs.erlang }}
+          gleam-version: ${{ steps.toolchain.outputs.gleam }}
+          rebar3-version: "3"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Check PowerShell syntax and dependency lock
+        shell: powershell
+        run: python -m unittest discover -s deploy/tests -p 'test_windows_manifest.py' -v
+      - name: Build native Windows shipment and pinned runtime
+        shell: powershell
+        run: .\deploy\windows\build.ps1 -OutputDirectory "$env:RUNNER_TEMP\vp-dist"
+      - name: Native process isolation and cancellation tests
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_PROCESS_HELPER = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64\tools\vp-process.exe"
+          python -m unittest discover -s test/windows -p 'test_process_host.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install, launch, persist, restart, and uninstall real package
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          python -m unittest discover -s deploy/tests -p 'test_windows_runtime.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish verified package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-puller-windows-x64
+          path: |
+            ${{ runner.temp }}/vp-dist/*.zip
+            ${{ runner.temp }}/vp-dist/*.sha256
+          if-no-files-found: error
