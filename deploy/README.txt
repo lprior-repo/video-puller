@@ -77,9 +77,12 @@ Runtime Dependencies:
 ---------------------
 Install these before starting; the unit runs with PATH=/usr/local/bin:/usr/bin
 :/bin and only the data directory writable.
+The Linux installer also needs Gleam 1.19.1 and rebar3 from mise.toml to build
+the release. It does not install runtime or build dependencies.
 
-- Erlang/OTP >= 25.0 (tested with OTP 26+/28.x)
+- Erlang/OTP 28.0.2, matching mise.toml
   - The release uses erlang-shipment which bundles the BEAM files
+  - Install OTP separately; only the Windows Setup package bundles its runtime
   - Only the Erlang runtime is needed, not the full development environment
 - ytdl-sub (subscription pull engine). Install it system-wide, e.g.
       sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install ytdl-sub
@@ -183,9 +186,9 @@ directory (700) under the data root, since the service has no login home and
 ProtectHome hides /home. The unit explicitly uses umask 022 so new Plex
 content is readable without a shared login.
 
-Plex picks new episodes up on a library scan; the app does not call Plex. Polls
-update the library in place, so rescanning (or Plex's periodic scan) after a
-poll is enough.
+With PLEX_URL, PLEX_SECTION_ID and a valid local Plex credential configured,
+the app requests library refreshes after new media is available. Without that
+integration, scan manually or enable Plex's periodic library scanning.
 
 Installation Details:
 ---------------------

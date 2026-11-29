@@ -7,6 +7,7 @@ import gleam/list
 import gleam/option.{type Option}
 import gleam/string
 import gleeunit/should
+import infra/platform
 import tooling/system
 
 pub type Probe =
@@ -464,6 +465,9 @@ pub fn read_text(probe: Probe, window: Window) -> String {
 }
 
 pub fn set_file_name(probe: Probe, dialog: Window, path: String) -> Nil {
+  // The native file chooser expects Windows paths, unlike filesystem APIs
+  // that accept the forward-slash paths used inside the Gleam application.
+  let path = platform.absolute_path(path) |> string.replace("/", "\\")
   let edits =
     children(probe, dialog)
     |> list.filter(fn(c) {

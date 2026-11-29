@@ -12,9 +12,10 @@ pub fn main() -> Nil {
   case mode, arguments {
     "echo", values ->
       io.println(json.to_string(json.array(values, json.string)))
-    "exit-after-close", _ -> {
+    "exit-after-close", [release] -> {
       close_output()
-      system.sleep(1000)
+      let assert Ok(_) = simplifile.write(release <> ".closed", "closed\n")
+      wait_file(release, system.monotonic_ms() + 30_000)
       system.halt(7)
     }
     "sleep", _ -> system.sleep(60_000)

@@ -27,8 +27,10 @@ installs begin with an empty channel list, and watched-video deletion is off.
 
 The Windows workflow builds the real installer and tests the installed runtime,
 SQLite, process cleanup, upgrades, restart and state-preserving uninstall before
-publishing a preview release. Application logic, deployment tools, fixtures and
-test scenarios are written in Gleam, with small native platform adapters.
+publishing a preview release. Download coordination, macOS deployment policy,
+test scenarios and fixtures, and release publishing are written in Gleam.
+Windows packaging and desktop integration use PowerShell, C# and Inno Setup,
+with native bindings for operating-system operations.
 The source lives on the `windows-jellyfin` branch;
 existing Plex configurations remain the default for source installations.
 
@@ -45,9 +47,9 @@ existing Plex configurations remain the default for source installations.
 
 ### Prerequisites
 
-Runtime (needed by both the dev run and a deployed instance):
+Runtime for source installations (the Windows installer bundles these):
 
-- Erlang/OTP >= 25 (tested on OTP 28)
+- Erlang/OTP 28.0.2, matching `mise.toml`
 - [`ytdl-sub`](https://github.com/jmbannon/ytdl-sub) — the subscription pull
   engine (`pipx install ytdl-sub`)
 - `yt-dlp` — single-video jobs, on-demand channel checks and channel-identity
@@ -57,12 +59,13 @@ Runtime (needed by both the dev run and a deployed instance):
 
 Development adds:
 
-- [Gleam](https://gleam.run/getting-started/installing/) >= 1.19
+- [Gleam](https://gleam.run/getting-started/installing/) 1.19.1 and rebar3,
+  matching `mise.toml`
 
 ### Get the code
 
 ```sh
-git clone https://github.com/lprior-repo/video-puller.git
+git clone --branch windows-jellyfin https://github.com/lprior-repo/video-puller.git
 cd video-puller
 just setup          # deps download + build (or: gleam deps download && gleam build)
 just ci             # format check + type check + tests
@@ -282,9 +285,10 @@ needed (`ytdl-sub` itself retains its normal Python runtime).
 - macOS + Plex: `./deploy/macos/install.sh` — LaunchAgent, data in
   `${DATA_DIR:-$HOME/PlexMedia/YouTube}`
 
-Both installers install the runtime dependencies, drop the release in place and
-wire the service; `deploy/README.txt` has the long form (dependencies,
-permissions, logs, uninstall).
+Both installers build or copy the release and wire the service. The macOS
+installer installs its runtime dependencies; install the runtime and build
+prerequisites yourself before running the Linux installer. `deploy/README.txt`
+has the long form (dependencies, permissions, logs, uninstall).
 
 ## Development
 
@@ -702,10 +706,13 @@ export MAX_FILESIZE=500M
 
 ### System Requirements
 
-Before deploying to production, ensure the following requirements are met:
+For source deployments, install the following dependencies. The Windows Setup
+installer bundles its runtime and download tools.
 
-- **Gleam**: Version 1.0.0 or higher
-- **Erlang/OTP**: Version 24 or higher (included in release build)
+- **Build tools**: Gleam 1.19.1 and rebar3 from `mise.toml`; needed to build,
+  not to run an exported shipment
+- **Erlang/OTP**: 28.0.2 from `mise.toml`; install it separately for an ordinary
+  Erlang shipment
 - **yt-dlp**: Latest version installed and accessible in PATH
   ```bash
   # Install yt-dlp
@@ -740,7 +747,8 @@ Before deploying to production, ensure the following requirements are met:
 just release
 
 # The release will be in build/erlang-shipment/
-# This includes the Erlang runtime - no external dependencies needed
+# The shipment contains the application's BEAM files and dependencies.
+# It uses separately installed Erlang/OTP and download tools.
 ```
 
 #### 2. Configuration

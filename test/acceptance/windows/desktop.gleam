@@ -62,29 +62,48 @@ fn with_desktop(name: String, scenario: fn(Desktop) -> Nil) -> Nil {
         capture,
         platform.join(installation.install, "VideoPuller.exe"),
       )
-    system.protect(fn() { scenario(desktop) }, fn() {
-      let _ =
-        system.attempt(fn() {
-          n.run(
-            installation.probe,
-            desktop.executable,
-            ["--quit"],
-            ".",
-            [],
-            55_000,
-          )
-          |> c.check_output
-        })
-      let log = platform.join(installation.state, "logs/desktop.log")
-      case c.exists(log) {
-        True -> {
-          let _ =
-            simplifile.copy_file(log, platform.join(capture, "desktop.log"))
-          Nil
+    system.protect(
+      fn() {
+        case system.attempt(fn() { scenario(desktop) }) {
+          Ok(_) -> Nil
+          Error(message) -> {
+            let _ =
+              system.attempt(fn() {
+                c.capture_owned(
+                  installation.probe,
+                  n.pid(installation.probe),
+                  capture,
+                  "failure",
+                )
+              })
+            panic as message
+          }
         }
-        False -> Nil
-      }
-    })
+      },
+      fn() {
+        let _ =
+          system.attempt(fn() {
+            n.run(
+              installation.probe,
+              desktop.executable,
+              ["--quit"],
+              ".",
+              [],
+              55_000,
+            )
+            |> c.check_output
+          })
+        let log = platform.join(installation.state, "logs/desktop.log")
+        case c.exists(log) {
+          True -> {
+            let _ =
+              simplifile.copy_file(log, platform.join(capture, "desktop.log"))
+            Nil
+          }
+          False -> Nil
+        }
+      },
+    )
   })
 }
 

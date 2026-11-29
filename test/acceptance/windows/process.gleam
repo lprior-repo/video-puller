@@ -241,10 +241,18 @@ fn argument_boundaries(ctx: Context) -> Nil {
 }
 
 fn exit_after_close(ctx: Context) -> Nil {
-  // Verify the fixture really exposes EOF before process exit, including any
-  // Erlang launcher handles, so the following regression cannot pass vacuously.
+  // Observe the VM whose handles the NIF closes, then run that same command
+  // under the production helper. Neither fixture may exit before release.
+  let ctx = Context(..ctx, fixture: c.env("VP_ACCEPTANCE_ERL"))
+  let release = platform.join(ctx.root, "direct-eof.release")
   let fixture =
-    n.start(ctx.probe, ctx.fixture, ["exit-after-close"], ".", environment(ctx))
+    n.start(
+      ctx.probe,
+      ctx.fixture,
+      eof_arguments(release),
+      ".",
+      environment(ctx),
+    )
   n.call(
     ctx.probe,
     "process_line",
@@ -253,10 +261,29 @@ fn exit_after_close(ctx: Context) -> Nil {
   )
   |> c.decode(decode.optional(decode.string))
   |> should.equal(None)
+  c.eventually("Fixture did not acknowledge closed output", 15_000, fn() {
+    c.exists(release <> ".closed")
+  })
   n.poll(ctx.probe, fixture) |> should.equal(None)
+  c.write(release, "release\n")
   wait(ctx, fixture, 15_000).code |> should.equal(7)
-  let #(child, _) = spawn(ctx, ["exit-after-close"])
+  let release = platform.join(ctx.root, "helper-eof.release")
+  let #(child, _) = spawn(ctx, eof_arguments(release))
+  c.eventually("Fixture did not close its output", 15_000, fn() {
+    c.exists(release <> ".closed")
+  })
+  n.poll(ctx.probe, child) |> should.equal(None)
+  c.write(release, "release\n")
   wait(ctx, child, 15_000).code |> should.equal(7)
+}
+
+fn eof_arguments(release: String) -> List(String) {
+  ["+S", "1:1", "+SDcpu", "1", "+SDio", "1", "-noshell", "-pa"]
+  |> list.append(string.split(c.env("VP_ACCEPTANCE_BEAM_PATHS"), ";"))
+  |> list.append([
+    "-s", "acceptance@windows@process_fixture", "main", "-s", "erlang", "halt",
+    "-extra", "fixture", "exit-after-close", release,
+  ])
 }
 
 fn control_eof(ctx: Context) -> Nil {
