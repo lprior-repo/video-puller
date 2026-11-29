@@ -230,8 +230,13 @@ def set_file_name(dialog, path):
         raise AssertionError("The filename field was not unique: " + repr(children(dialog)))
     edit = choices[0]
     buffer = ctypes.create_unicode_buffer(value)
-    if not _send(edit, 0x000C, 0, ctypes.cast(buffer, ctypes.c_void_p).value):  # WM_SETTEXT
-        raise AssertionError("The Save dialog rejected its filename")
+    # Edit the selection like a paste. WM_SETTEXT is an initialization path;
+    # merely changing the displayed text did not change the native Save result
+    # in the Windows acceptance run. EM_REPLACESEL emits edit notifications and
+    # maintains edit/undo state, as documented for a standard Edit control.
+    _send(edit, 0x00B1, 0, -1)  # EM_SETSEL: select the original filename
+    _send(edit, 0x00C2, 1, ctypes.cast(buffer, ctypes.c_void_p).value)  # EM_REPLACESEL
+    _send(edit, 0x00B7)  # EM_SCROLLCARET: show the actual filename in screenshots
     if read_edit_text(edit) != value:
         raise AssertionError("The Save dialog did not retain the exact Unicode filename")
 

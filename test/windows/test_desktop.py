@@ -178,22 +178,32 @@ class WindowsDesktopTests(unittest.TestCase):
         window_ui.capture_window(dialog, self.capture / (capture_name + "-save-dialog.png"))
         window_ui.click_button(dialog, "Save")
         instructions = window_ui.wait_window({self.process.pid}, lambda item: item.title == "Your subscriptions file")
-        self.assertEqual(destination.read_bytes().decode("utf-8"), expected)
         self.assertTrue(any("Import subscriptions.txt" in item.title
                             for item in window_ui.children(instructions)))
         window_ui.capture_window(instructions, self.capture / (capture_name + "-instructions.png"))
 
         # ShellExecute launches this test's Notepad from the desktop. Enumerate
-        # only its descendants, then act on the observed file-specific window.
+        # only its descendants. Capture its actual title before asserting the
+        # destination, so a changed Save result remains diagnosable and the
+        # test's own editor can still be closed on failure.
         notepad = window_ui.wait_window({self.process.pid}, lambda item:
-            item.class_name.casefold() == "notepad" and destination.name in item.title)
+            item.class_name.casefold() == "notepad")
         self.notepads.append(notepad)
+        window_ui.capture_window(notepad, self.capture / (capture_name + "-notepad.png"))
+        details = json.dumps({
+            "expected_destination": str(destination),
+            "actual_notepad_title": notepad.title,
+            "files_in_test_destination": sorted(path.name for path in destination.parent.iterdir()),
+            "desktop_log_tail": self.diagnostics(),
+        }, ensure_ascii=True, indent=2)
+        self.assertTrue(destination.is_file(), "The Save dialog returned a different destination:\n" + details)
+        self.assertIn(destination.name, notepad.title, details)
+        self.assertEqual(destination.read_bytes().decode("utf-8"), expected, details)
         editors = [item for item in window_ui.children(notepad)
                    if item.visible and item.class_name.casefold() == "edit"]
         self.assertEqual(len(editors), 1, repr(window_ui.children(notepad)))
         self.wait_for(lambda: window_ui.read_edit_text(editors[0]).replace("\r\n", "\n") == expected.replace("\r\n", "\n"),
                       "Notepad did not show the saved UTF-8 subscription list", timeout=10)
-        window_ui.capture_window(notepad, self.capture / (capture_name + "-notepad.png"))
         window_ui.click_button(instructions, "OK")
         window_ui.close_window(notepad)
         self.wait_for(lambda: not window_ui.exists(notepad), "The test Notepad window did not close", timeout=10)

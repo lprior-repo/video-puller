@@ -25,9 +25,36 @@ def caption(value):
 
 
 def wait_button(process, text, timeout=30):
-    return window_ui.wait_window({process.pid}, lambda window: any(
-        child.visible and child.enabled and caption(child.title) == text
-        for child in window_ui.children(window)), timeout=timeout)
+    try:
+        return window_ui.wait_window({process.pid}, lambda window: any(
+            child.visible and child.enabled and caption(child.title) == text
+            for child in window_ui.children(window)), timeout=timeout)
+    except AssertionError as error:
+        diagnostics = capture_setup_windows(process, "wait-failure")
+        failure = AssertionError(f"{error}\nWaiting for {text!r}. Setup windows: {diagnostics}")
+        failure.setup_diagnostics = True
+        raise failure from error
+
+
+def capture_setup_windows(process, label):
+    """Capture only this test's observed process tree, with bounded PrintWindow."""
+    directory = Path(os.environ.get("VIDEO_PULLER_SETUP_CAPTURE_DIR", tempfile.gettempdir()))
+    directory.mkdir(parents=True, exist_ok=True)
+    description = []
+    for index, window in enumerate(window_ui.windows(window_ui.descendants({process.pid}))):
+        # A setup failure can display a plain modal before the wizard exists.
+        # Its child text is more useful than the generic top-level "Setup" title.
+        controls = window_ui.children(window)
+        entry = {"window": vars(window), "controls": [vars(child) for child in controls]}
+        if index < 3:
+            try:
+                window_ui.capture_window(window, directory / f"{label}-{process.pid}-{index}.png")
+            except (OSError, RuntimeError, TimeoutError, AssertionError, subprocess.TimeoutExpired) as capture_error:
+                entry["capture_error"] = str(capture_error)
+        description.append(entry)
+    encoded = json.dumps(description, ensure_ascii=True, indent=2)
+    (directory / f"{label}-{process.pid}.json").write_text(encoded, encoding="utf-8")
+    return encoded
 
 
 def stop_test_process(process):
@@ -35,6 +62,18 @@ def stop_test_process(process):
         subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
                        capture_output=True, timeout=15)
         process.wait(timeout=15)
+
+
+def jellyfin_registrations():
+    import winreg
+    found = []
+    for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"Software\Jellyfin\Server", 0, winreg.KEY_READ | view) as key:
+                found.append(winreg.QueryValueEx(key, "InstallFolder")[0])
+        except FileNotFoundError:
+            pass
+    return found
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("VIDEO_PULLER_WINDOWS_SETUP"),
@@ -85,8 +124,15 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
         self.fail("Installed desktop launcher did not start the service")
 
     def interactive_setup(self, preview=False):
+        self.setup_count += 1
+        self.captures.mkdir(parents=True, exist_ok=True)
+        log = self.captures / f"setup-interactive-{self.setup_count}.log"
+        # Preselect the normal task through Inno's supported argument, then
+        # exercise every subsequent user-visible integration step below.
+        tasks = "/TASKS=" if preview else "/TASKS=jellyfin"
         process = subprocess.Popen([str(self.setup), "/SP-", "/NORESTART", f"/DIR={self.install}",
-                                    f"/MEDIADIR={self.media}", f"/PORT={self.port}", "/MINFREEGB=1", "/TASKS="])
+                                    f"/MEDIADIR={self.media}", f"/PORT={self.port}", "/MINFREEGB=1", tasks,
+                                    f"/LOG={log}"])
         try:
             window = wait_button(process, "Next >", timeout=60)
             if preview:
@@ -108,7 +154,9 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
                 process.wait(timeout=30)
                 self.assertFalse((self.install / "installation.json").exists())
                 return
+            self.assertEqual(jellyfin_registrations(), [], "Integrated vendor flow requires a clean disposable runner")
             window_ui.click_button(window, "Install")
+            self.cancel_integrated_jellyfin_and_continue(process)
             window = wait_button(process, "Finish", timeout=600)
             window_ui.capture_window(window, self.captures / "setup-finished.png")
             # Exercise the default Finish -> Open app path, including the tray
@@ -116,8 +164,39 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
             window_ui.click_button(window, "Finish")
             self.assertEqual(process.wait(timeout=30), 0)
             self.wait_for_health()
+        except Exception as error:
+            # Diagnostics must survive the isolated installation's cleanup.
+            if not getattr(error, "setup_diagnostics", False):
+                capture_setup_windows(process, "interactive-failure")
+            if log.exists():
+                tail = log.read_text(encoding="utf-8", errors="replace")[-24000:]
+                print("Interactive Setup log:\n" + tail.encode("ascii", "backslashreplace").decode("ascii"))
+            raise
         finally:
             stop_test_process(process)
+
+    def cancel_integrated_jellyfin_and_continue(self, process):
+        def explanation_contains(message):
+            return lambda item: any(message in child.title for child in window_ui.children(item))
+
+        offer = window_ui.wait_window({process.pid}, explanation_contains("Install Jellyfin now?"), timeout=45)
+        window_ui.capture_window(offer, self.captures / "setup-jellyfin-offer.png")
+        window_ui.click_button(offer, "Yes")
+        vendor = window_ui.wait_window({process.pid}, lambda item: "Jellyfin" in item.title and any(
+            child.visible and child.enabled and caption(child.title) == "Next >"
+            for child in window_ui.children(item)), timeout=90)
+        window_ui.capture_window(vendor, self.captures / "setup-bundled-jellyfin.png")
+        # Stop at the vendor's welcome page. This verifies the real bundled
+        # launch without silently creating a Windows service in CI.
+        window_ui.close_window(vendor)
+        cancellation = wait_button(process, "Yes")
+        self.assertIn("Jellyfin", cancellation.title)
+        window_ui.click_button(cancellation, "Yes")
+        recovery = window_ui.wait_window({process.pid}, explanation_contains(
+            "Continue installing Video Puller without Jellyfin?"), timeout=45)
+        window_ui.capture_window(recovery, self.captures / "setup-jellyfin-cancel-recovery.png")
+        window_ui.click_button(recovery, "Yes")
+        self.assertEqual(jellyfin_registrations(), [])
 
     def stopped_by_setup(self):
         self.desktop.wait(timeout=20)
@@ -198,24 +277,13 @@ class WindowsSetupLifecycleTest(unittest.TestCase):
                      "Requires the bundled official Jellyfin installer on Windows")
 class JellyfinVendorWizardTest(unittest.TestCase):
     def test_exact_vendor_wizard_launches_and_cancels_without_installing_a_service(self):
-        import winreg
         directory = Path(os.environ["VIDEO_PULLER_WINDOWS_SETUP"]).resolve().parent
         installer = directory / "setup-dependencies/Jellyfin-Setup.exe"
         lock = json.loads((ROOT / "deploy/windows/setup-dependencies.lock.json").read_text())
         with installer.open("rb") as file:
             self.assertEqual(hashlib.file_digest(file, "sha256").hexdigest(), lock["artifacts"]["jellyfin"]["sha256"])
 
-        def registrations():
-            found = []
-            for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
-                try:
-                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"Software\Jellyfin\Server", 0, winreg.KEY_READ | view) as key:
-                        found.append(winreg.QueryValueEx(key, "InstallFolder")[0])
-                except FileNotFoundError:
-                    pass
-            return found
-
-        self.assertEqual(registrations(), [], "Vendor wizard test requires a clean disposable runner")
+        self.assertEqual(jellyfin_registrations(), [], "Vendor wizard test requires a clean disposable runner")
         process = subprocess.Popen([str(installer)])
         try:
             window = wait_button(process, "Next >", timeout=45)
@@ -226,7 +294,7 @@ class JellyfinVendorWizardTest(unittest.TestCase):
             confirmation = wait_button(process, "Yes")
             window_ui.click_button(confirmation, "Yes")
             process.wait(timeout=30)
-            self.assertEqual(registrations(), [])
+            self.assertEqual(jellyfin_registrations(), [])
         finally:
             stop_test_process(process)
 

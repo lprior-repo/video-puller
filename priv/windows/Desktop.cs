@@ -815,6 +815,7 @@ internal sealed class DesktopContext : ApplicationContext
                             throw new InvalidOperationException("Choose a folder such as Documents for your editable copy. Video Puller's internal files are managed automatically.");
                         File.WriteAllText(path, text, new UTF8Encoding(false));
                         saved = true;
+                        log.Write("Saved subscriptions copy: " + path);
                         ProcessStartInfo notepad = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe"));
                         notepad.Arguments = "\"" + path + "\"";
                         notepad.UseShellExecute = true;

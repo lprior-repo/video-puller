@@ -88,11 +88,11 @@ begin
   Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
 end;
 
-function ActionArguments(const ScriptPath, Action, ResultPath: String): String;
+function ActionArguments(const ScriptPath, Action, ResultPath, InstallRoot: String): String;
 begin
   Result := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
     QuoteArgument(ScriptPath) + ' -Action ' + Action + ' -InstallRoot ' +
-    QuoteArgument(ExpandConstant('{app}')) + ' -ResultPath ' + QuoteArgument(ResultPath);
+    QuoteArgument(InstallRoot) + ' -ResultPath ' + QuoteArgument(ResultPath);
 end;
 
 function JellyfinRegistered: Boolean;
@@ -127,7 +127,10 @@ begin
   ExtractTemporaryFiles('{tmp}\payload\common.ps1');
   ExtractTemporaryFiles('{tmp}\payload\setup-action.ps1');
   InfoPath := ExpandConstant('{tmp}\installation.ini');
-  Parameters := ActionArguments(ExpandConstant('{tmp}\payload\setup-action.ps1'), 'inspect', InfoPath);
+  { The selected/default DirEdit is ready here. The app constant is initialized
+    only after the wizard advances, so expanding it here raises a fatal modal. }
+  Parameters := ActionArguments(ExpandConstant('{tmp}\payload\setup-action.ps1'),
+    'inspect', InfoPath, WizardDirValue);
   if not Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     RaiseException('Windows could not read the installation settings. Please try again.');
   if ResultCode <> 0 then
@@ -212,7 +215,8 @@ begin
   try
   ExtractTemporaryFiles('{tmp}\payload\*');
   ResultPath := ExpandConstant('{tmp}\install-result.ini');
-  Parameters := ActionArguments(ExpandConstant('{tmp}\payload\setup-action.ps1'), 'install', ResultPath);
+  Parameters := ActionArguments(ExpandConstant('{tmp}\payload\setup-action.ps1'),
+    'install', ResultPath, ExpandConstant('{app}'));
   if not ExistingInstall then
     Parameters := Parameters + ' -MediaDirectory ' + QuoteArgument(MediaPage.Values[0]);
   if WizardIsTaskSelected('startup') then
@@ -249,7 +253,8 @@ var
 begin
   if CurUninstallStep = usUninstall then begin
     ResultPath := ExpandConstant('{tmp}\uninstall-result.ini');
-    Parameters := ActionArguments(ExpandConstant('{app}\setup\setup-action.ps1'), 'uninstall', ResultPath);
+    Parameters := ActionArguments(ExpandConstant('{app}\setup\setup-action.ps1'),
+      'uninstall', ResultPath, ExpandConstant('{app}'));
     if not Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
       RaiseException('Windows could not start removal. Your videos and settings have been kept.');
     if ResultCode <> 0 then

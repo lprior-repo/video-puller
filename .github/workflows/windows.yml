@@ -125,6 +125,8 @@ jobs:
           path: |
             ${{ runner.temp }}/vp-desktop-captures/**/*.png
             ${{ runner.temp }}/vp-setup-captures/**/*.png
+            ${{ runner.temp }}/vp-setup-captures/**/*.json
+            ${{ runner.temp }}/vp-setup-captures/**/*.log
             ${{ runner.temp }}/vp-ui-screenshots/**/*.png
           if-no-files-found: ignore
       - name: Publish verified Setup artifact

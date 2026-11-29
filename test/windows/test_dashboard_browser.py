@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -30,6 +31,13 @@ def argument_frame(arguments):
 @unittest.skipUnless(os.name == "nt" and os.environ.get("VIDEO_PULLER_WINDOWS_PACKAGE"),
                      "Requires the real Windows package and installed Edge")
 class DashboardBrowserTest(unittest.TestCase):
+    def report_server_log(self):
+        # Windows runners can use cp1252 stdout. Keep a failure's original
+        # traceback even when the application log contains Unicode paths.
+        log = (self.root / "server.log").read_text(encoding="utf-8", errors="replace")[-12000:]
+        encoding = sys.stdout.encoding or "utf-8"
+        print(log.encode(encoding, errors="backslashreplace").decode(encoding))
+
     def setUp(self):
         self.package = Path(os.environ["VIDEO_PULLER_WINDOWS_PACKAGE"]).resolve()
         self.temporary = tempfile.TemporaryDirectory(prefix="VP browser acceptance ")
@@ -262,7 +270,7 @@ class DownloadFixture {
 
                 for invalid_bytes, expected_error in (
                     (b"\xff\xfeN\x00o\x00t\x00e\x00p\x00a\x00d\x00", "UTF-8"),
-                    (b"#" + b"x" * 262144, "too large"),
+                    (b"#" + b"x" * 262144, "smaller than 256 KiB"),
                 ):
                     page.locator("#subscription-file").set_input_files({
                         "name": "subscriptions.txt", "mimeType": "text/plain", "buffer": invalid_bytes,
@@ -364,7 +372,7 @@ class DownloadFixture {
                     self.assertEqual(connection.execute("PRAGMA quick_check").fetchone(), ("ok",))
             except Exception:
                 page.screenshot(path=str(self.capture / "dashboard-failure.png"), full_page=True)
-                print((self.root / "server.log").read_text(errors="replace")[-12000:])
+                self.report_server_log()
                 raise
             finally:
                 context.close()
@@ -493,6 +501,10 @@ class DownloadFixture {
                 page.get_by_role("link", name="Failed", exact=True).click()
                 expect(page.locator(".status-badge")).to_have_count(1)
                 expect(page.locator(".status-badge")).to_have_text("Failed")
+                expect(page.get_by_text(
+                    "Download failed with exit code 1: Deliberate offline fixture failure for the Retry UI.",
+                    exact=False,
+                )).to_be_visible()
                 page.screenshot(path=str(self.capture / "history-failed.png"), full_page=True)
                 page.get_by_role("button", name="Retry", exact=True).click()
                 expect(page).to_have_url(self.url + "/queue")
@@ -542,7 +554,7 @@ class DownloadFixture {
                 self.assertEqual(errors, [], "Browser JavaScript errors")
             except Exception:
                 page.screenshot(path=str(self.capture / "other-pages-failure.png"), full_page=True)
-                print((self.root / "server.log").read_text(errors="replace")[-12000:])
+                self.report_server_log()
                 raise
             finally:
                 context.close()

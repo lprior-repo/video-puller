@@ -11,9 +11,11 @@ import engine/parser
 import engine/shell
 import engine/ytdlp
 import gleam/erlang/process.{type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option}
 import gleam/otp/actor
+import gleam/regexp
 import gleam/result
 import gleam/string
 import infra/platform
@@ -116,6 +118,55 @@ fn get_basename_without_ext(path: String) -> String {
   }
 }
 
+/// Keep failure feedback useful without persisting a verbose process log.
+/// Streaming ports already merge stderr into these captured output lines.
+fn download_failure_message(exit_code: Int, lines: List(String)) -> String {
+  let prefix = "Download failed with exit code " <> int.to_string(exit_code)
+  let candidates = lines |> list.reverse |> list.filter_map(summary_line)
+  let detail =
+    candidates
+    |> list.find(fn(line) { string.contains(string.lowercase(line), "error:") })
+    |> result.or(list.first(candidates))
+  case detail {
+    Error(_) -> prefix <> ". No error details were reported."
+    Ok(line) -> {
+      // Signed media URLs and URL credentials are unnecessary for recovery.
+      let assert Ok(urls) = regexp.from_string("(?i)https?://[^\\s<>]+")
+      let line = regexp.replace(urls, line, "[URL]")
+      let detail = case string.length(line) > 400 {
+        True -> string.slice(line, 0, 399) <> "…"
+        False -> line
+      }
+      prefix <> ": " <> detail
+    }
+  }
+}
+
+fn summary_line(line: String) -> Result(String, Nil) {
+  let assert Ok(terminal_codes) =
+    regexp.from_string("\u{1b}\\[[0-?]*[ -/]*[@-~]")
+  let assert Ok(controls) = regexp.from_string("[\\x00-\\x1f\\x7f]")
+  let line = regexp.replace(terminal_codes, line, "")
+  let line = regexp.replace(controls, line, " ") |> string.trim
+  let lower = string.lowercase(line)
+  let excluded = [
+    "[debug]",
+    "[download]",
+    "cookie:",
+    "set-cookie:",
+    "authorization:",
+    "proxy-authorization:",
+    "password:",
+  ]
+  case
+    line == ""
+    || list.any(excluded, fn(prefix) { string.starts_with(lower, prefix) })
+  {
+    True -> Error(Nil)
+    False -> Ok(line)
+  }
+}
+
 /// Handle messages sent to the downloader actor
 fn handle_message(
   state: DownloaderState,
@@ -189,7 +240,11 @@ fn execute_download_streaming(
                     job_id,
                     "Download reported success but file not found",
                   )
-                _ -> DownloadFailed(job_id, "Download failed with exit code")
+                _ ->
+                  DownloadFailed(
+                    job_id,
+                    download_failure_message(exit_code, output_lines),
+                  )
               }
           }
         }
