@@ -17,9 +17,16 @@ internal static class NativeProbe
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
     private static readonly Dictionary<int, Child> Children = new Dictionary<int, Child>();
-    private static readonly Dictionary<long, IntPtr> Handles = new Dictionary<long, IntPtr>();
+    private static readonly Dictionary<long, WatchedProcess> Handles = new Dictionary<long, WatchedProcess>();
     private static int nextChild;
     private static long nextHandle;
+
+    private sealed class WatchedProcess
+    {
+        internal IntPtr Handle;
+        internal int Pid;
+        internal string QueryError;
+    }
 
     private sealed class Child : IDisposable
     {
@@ -90,7 +97,7 @@ internal static class NativeProbe
     {
         foreach (Child child in Children.Values) child.Dispose();
         Children.Clear();
-        foreach (IntPtr handle in Handles.Values) CloseHandle(handle);
+        foreach (WatchedProcess process in Handles.Values) CloseHandle(process.Handle);
         Handles.Clear();
     }
 
@@ -102,6 +109,7 @@ internal static class NativeProbe
         string op = Text(request, "op");
         if (op == "dispose") { Dispose(); return true; }
         if (op == "pid") return Process.GetCurrentProcess().Id;
+        if (op == "process_identity") return DescribeProcess(Handles[Convert.ToInt64(request["handle"])]);
         if (op == "process_start")
         {
             var info = new ProcessStartInfo(Text(request, "executable"));
@@ -162,25 +170,40 @@ internal static class NativeProbe
         }
         if (op == "processes")
         {
-            var entries = new List<object>(); IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
-            if (snapshot == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
-            try
+            long snapshotStarted;
+            GetSystemTimePreciseAsFileTime(out snapshotStarted);
+            return ProcessSnapshot().Select(entry =>
             {
-                ProcessEntry entry = new ProcessEntry(); entry.size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
-                bool more = Process32First(snapshot, ref entry);
-                while (more) { entries.Add(new { pid = entry.pid, parent = entry.parent, image = entry.image }); more = Process32Next(snapshot, ref entry); }
-            }
-            finally { CloseHandle(snapshot); }
-            return entries;
+                var errors = new List<string>();
+                long? created = null;
+                IntPtr handle = OpenProcess(0x1000, false, (int)entry.pid);
+                if (handle == IntPtr.Zero) errors.Add(NativeError("OpenProcess(query)"));
+                else { try { created = ProcessCreated(handle, errors); } finally { CloseHandle(handle); } }
+                if (created.HasValue && created.Value > snapshotStarted)
+                {
+                    errors.Add("Process created after snapshot began; creation=" + created.Value + ", snapshot=" + snapshotStarted);
+                    created = null;
+                }
+                return new { pid = entry.pid, parent = entry.parent, image = entry.image, created = created, error = String.Join("; ", errors) };
+            }).ToArray();
         }
         if (op == "open_process")
         {
-            IntPtr handle = OpenProcess(0x100000, false, Number(request, "pid"));
+            int watchedPid = Number(request, "pid");
+            string queryError = "";
+            IntPtr handle = OpenProcess(0x101000, false, watchedPid);
+            if (handle == IntPtr.Zero)
+            {
+                queryError = NativeError("OpenProcess(query)");
+                handle = OpenProcess(0x100000, false, watchedPid);
+            }
             if (handle == IntPtr.Zero) return 0;
-            long id = ++nextHandle; Handles.Add(id, handle); return id;
+            long id = ++nextHandle;
+            Handles.Add(id, new WatchedProcess { Handle = handle, Pid = watchedPid, QueryError = queryError });
+            return id;
         }
-        if (op == "wait_handle") return WaitForSingleObject(Handles[Convert.ToInt64(request["handle"])], (uint)Number(request, "timeout"));
-        if (op == "close_handle") { long id = Convert.ToInt64(request["handle"]); CloseHandle(Handles[id]); Handles.Remove(id); return true; }
+        if (op == "wait_handle") return WaitForSingleObject(Handles[Convert.ToInt64(request["handle"])].Handle, (uint)Number(request, "timeout"));
+        if (op == "close_handle") { long id = Convert.ToInt64(request["handle"]); CloseHandle(Handles[id].Handle); Handles.Remove(id); return true; }
         if (op == "short_path") { var path = new StringBuilder(32768); if (GetShortPathName(Text(request, "path"), path, (uint)path.Capacity) == 0) throw new System.ComponentModel.Win32Exception(); return path.ToString(); }
         if (op == "canonical_path")
         {
@@ -249,6 +272,58 @@ internal static class NativeProbe
         }
         return result.Append('\\', slashes * 2).Append('"').ToString();
     }
+
+    private static string NativeError(string operation)
+    {
+        return operation + ": " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message;
+    }
+
+    private static long? ProcessCreated(IntPtr handle, List<string> errors)
+    {
+        long created, exit, kernel, user;
+        if (GetProcessTimes(handle, out created, out exit, out kernel, out user)) return created;
+        errors.Add(NativeError("GetProcessTimes"));
+        return null;
+    }
+
+    private static List<ProcessEntry> ProcessSnapshot()
+    {
+        var entries = new List<ProcessEntry>();
+        IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+        if (snapshot == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            ProcessEntry entry = new ProcessEntry(); entry.size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+            bool more = Process32First(snapshot, ref entry);
+            while (more) { entries.Add(entry); more = Process32Next(snapshot, ref entry); }
+        }
+        finally { CloseHandle(snapshot); }
+        return entries;
+    }
+
+    private static object DescribeProcess(WatchedProcess process)
+    {
+        var errors = new List<string>();
+        string image = null;
+        long? created = null;
+        int? parent = null;
+        if (process.QueryError.Length != 0) errors.Add(process.QueryError);
+        else
+        {
+            created = ProcessCreated(process.Handle, errors);
+            var path = new StringBuilder(32768); uint size = (uint)path.Capacity;
+            if (QueryFullProcessImageName(process.Handle, 0, path, ref size)) image = path.ToString();
+            else errors.Add(NativeError("QueryFullProcessImageName"));
+        }
+        try
+        {
+            foreach (ProcessEntry entry in ProcessSnapshot())
+                if (entry.pid == process.Pid) { parent = (int)entry.parent; break; }
+        }
+        catch (System.ComponentModel.Win32Exception error) { errors.Add("ProcessSnapshot: " + error.Message); }
+        return new { pid = process.Pid, parent = parent, image = image, created = created,
+            status = WaitForSingleObject(process.Handle, 0), error = String.Join("; ", errors) };
+    }
     private static int Pid(IntPtr hwnd) { uint pid; GetWindowThreadProcessId(hwnd, out pid); return (int)pid; }
     private static object Describe(IntPtr hwnd)
     {
@@ -285,10 +360,13 @@ internal static class NativeProbe
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct ProcessEntry { public uint size, usage, pid; public UIntPtr heap; public uint module, threads, parent; public int priority; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string image; }
     [StructLayout(LayoutKind.Sequential)] private struct RectangleBounds { public int left, top, right, bottom; }
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll")] private static extern void GetSystemTimePreciseAsFileTime(out long time);
     [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode)] private static extern bool Process32First(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)] private static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
     [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern uint GetShortPathName(string path, StringBuilder output, uint capacity);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);

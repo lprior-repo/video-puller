@@ -1,11 +1,14 @@
 import acceptance/support/runner
 import acceptance/windows/common as c
 import acceptance/windows/native as n
+import acceptance/windows/process_tree
 import acceptance/windows/runtime
 import envoy
 import gleam/bytes_tree
 import gleam/erlang/process as beam
 import gleam/http/response
+import gleam/int
+import gleam/json
 import gleam/list
 import gleam/option.{None}
 import gleam/result
@@ -22,6 +25,10 @@ pub type Desktop {
     capture: String,
     executable: String,
   )
+}
+
+type WatchedProcess {
+  WatchedProcess(handle: Int, identity: n.ProcessIdentity)
 }
 
 pub fn main() -> Nil {
@@ -62,48 +69,38 @@ fn with_desktop(name: String, scenario: fn(Desktop) -> Nil) -> Nil {
         capture,
         platform.join(installation.install, "VideoPuller.exe"),
       )
-    system.protect(
-      fn() {
-        case system.attempt(fn() { scenario(desktop) }) {
-          Ok(_) -> Nil
-          Error(message) -> {
-            let _ =
-              system.attempt(fn() {
-                c.capture_owned(
-                  installation.probe,
-                  n.pid(installation.probe),
-                  capture,
-                  "failure",
-                )
-              })
-            panic as message
-          }
+    system.protect(fn() { scenario(desktop) }, fn() {
+      let _ =
+        system.attempt(fn() {
+          c.capture_owned(
+            installation.probe,
+            n.pid(installation.probe),
+            capture,
+            "teardown",
+          )
+        })
+      let _ =
+        system.attempt(fn() {
+          n.run(
+            installation.probe,
+            desktop.executable,
+            ["--quit"],
+            ".",
+            [],
+            55_000,
+          )
+          |> c.check_output
+        })
+      let log = platform.join(installation.state, "logs/desktop.log")
+      case c.exists(log) {
+        True -> {
+          let _ =
+            simplifile.copy_file(log, platform.join(capture, "desktop.log"))
+          Nil
         }
-      },
-      fn() {
-        let _ =
-          system.attempt(fn() {
-            n.run(
-              installation.probe,
-              desktop.executable,
-              ["--quit"],
-              ".",
-              [],
-              55_000,
-            )
-            |> c.check_output
-          })
-        let log = platform.join(installation.state, "logs/desktop.log")
-        case c.exists(log) {
-          True -> {
-            let _ =
-              simplifile.copy_file(log, platform.join(capture, "desktop.log"))
-            Nil
-          }
-          False -> Nil
-        }
-      },
-    )
+        False -> Nil
+      }
+    })
   })
 }
 
@@ -135,18 +132,31 @@ fn wait_ready(desktop: Desktop, child: n.Child) -> n.Window {
   )
 }
 
-fn capture_descendants(desktop: Desktop, child: n.Child) -> List(Int) {
+fn capture_descendants(
+  desktop: Desktop,
+  child: n.Child,
+) -> List(WatchedProcess) {
   let probe = desktop.installation.probe
+  let tree = n.descendant_processes(probe, [child.pid])
   let handles =
-    n.descendants(probe, [child.pid])
-    |> list.filter(fn(pid) { pid != child.pid })
-    |> list.filter_map(fn(pid) {
-      let handle = n.open_process(probe, pid)
+    tree
+    |> list.filter(fn(entry) { entry.pid != child.pid })
+    |> list.filter_map(fn(entry) {
+      let handle = n.open_process(probe, entry.pid)
       case handle {
         0 -> Error(Nil)
         _ ->
           case n.wait_handle(probe, handle, 0) {
-            258 -> Ok(handle)
+            258 -> {
+              let identity = n.process_identity(probe, handle)
+              let assert True =
+                identity.pid == entry.pid && identity.created == entry.created
+                as {
+                  "Process identity changed during capture: "
+                  <> string.inspect(identity)
+                }
+              Ok(WatchedProcess(handle, identity))
+            }
             _ -> {
               n.close_handle(probe, handle)
               Error(Nil)
@@ -154,15 +164,104 @@ fn capture_descendants(desktop: Desktop, child: n.Child) -> List(Int) {
           }
       }
     })
+  c.write(
+    platform.join(
+      desktop.capture,
+      "descendants-" <> int.to_string(child.pid) <> ".json",
+    ),
+    json.to_string(
+      json.object([
+        #("recorded_at", json.string(system.utc_timestamp())),
+        #("desktop_pid", json.int(child.pid)),
+        #("tree", json.array(tree, process_entry_json)),
+        #(
+          "watched",
+          json.array(handles, fn(watched) {
+            json.object([
+              #("handle", json.int(watched.handle)),
+              #("identity", process_identity_json(watched.identity)),
+            ])
+          }),
+        ),
+      ]),
+    ),
+  )
   let assert True = list.length(handles) >= 4
     as "Expected contained helper, PowerShell and Erlang descendants"
   handles
 }
 
-fn stopped(desktop: Desktop, handles: List(Int)) -> Nil {
-  list.each(handles, fn(handle) {
-    n.wait_handle(desktop.installation.probe, handle, 15_000) |> should.equal(0)
+fn stopped(desktop: Desktop, handles: List(WatchedProcess)) -> Nil {
+  let probe = desktop.installation.probe
+  list.each(handles, fn(watched) {
+    let status = n.wait_handle(probe, watched.handle, 15_000)
+    case status {
+      0 -> Nil
+      _ -> {
+        let _ =
+          system.attempt(fn() {
+            c.write(
+              platform.join(
+                desktop.capture,
+                "survivor-" <> int.to_string(watched.identity.pid) <> ".json",
+              ),
+              json.to_string(
+                json.object([
+                  #("recorded_at", json.string(system.utc_timestamp())),
+                  #("failed_handle", json.int(watched.handle)),
+                  #("wait_status", json.int(status)),
+                  #(
+                    "watched",
+                    json.array(handles, fn(other) {
+                      json.object([
+                        #("handle", json.int(other.handle)),
+                        #("captured", process_identity_json(other.identity)),
+                        #(
+                          "current",
+                          process_identity_json(n.process_identity(
+                            probe,
+                            other.handle,
+                          )),
+                        ),
+                      ])
+                    }),
+                  ),
+                ]),
+              ),
+            )
+          })
+        let assert 0 = status
+          as {
+            "Captured process did not stop: PID "
+            <> int.to_string(watched.identity.pid)
+            <> " "
+            <> string.inspect(watched.identity.image)
+          }
+        Nil
+      }
+    }
   })
+}
+
+fn process_entry_json(entry: process_tree.Entry) -> json.Json {
+  json.object([
+    #("pid", json.int(entry.pid)),
+    #("parent", json.int(entry.parent)),
+    #("image", json.string(entry.image)),
+    #("created", json.nullable(entry.created, json.int)),
+    #("error", json.string(entry.error)),
+  ])
+}
+
+fn process_identity_json(identity: n.ProcessIdentity) -> json.Json {
+  json.object([
+    #("pid", json.int(identity.pid)),
+    #("parent", json.nullable(identity.parent, json.int)),
+    #("image", json.nullable(identity.image, json.string)),
+    #("created", json.nullable(identity.created, json.int)),
+    #("status", json.int(identity.status)),
+    #("error", json.string(identity.error)),
+  ])
 }
 
 fn quit(desktop: Desktop, child: n.Child) -> Nil {

@@ -1,4 +1,5 @@
 import acceptance/support/driver
+import acceptance/windows/process_tree
 import envoy
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
@@ -17,6 +18,17 @@ pub type Child {
   Child(id: Int, pid: Int)
 }
 
+pub type ProcessIdentity {
+  ProcessIdentity(
+    pid: Int,
+    parent: Option(Int),
+    image: Option(String),
+    created: Option(Int),
+    status: Int,
+    error: String,
+  )
+}
+
 pub type Output {
   Output(code: Int, stdout: String, stderr: String)
 }
@@ -33,10 +45,6 @@ pub type Window {
     owner_handle: Int,
     parent_handle: Int,
   )
-}
-
-pub type ProcessEntry {
-  ProcessEntry(pid: Int, parent: Int)
 }
 
 pub fn start_probe() -> Probe {
@@ -297,28 +305,37 @@ pub fn describe(probe: Probe, handle: Int, pid: Int) -> Window {
 }
 
 pub fn descendants(probe: Probe, roots: List(Int)) -> List(Int) {
+  descendant_processes(probe, roots) |> list.map(fn(entry) { entry.pid })
+}
+
+pub fn descendant_processes(
+  probe: Probe,
+  roots: List(Int),
+) -> List(process_tree.Entry) {
+  read_process_tree(probe, roots, 3)
+}
+
+fn read_process_tree(
+  probe: Probe,
+  roots: List(Int),
+  attempts: Int,
+) -> List(process_tree.Entry) {
   let decoder = {
     use pid <- decode.field("pid", decode.int)
     use parent <- decode.field("parent", decode.int)
-    decode.success(ProcessEntry(pid, parent))
+    use image <- decode.field("image", decode.string)
+    use created <- decode.field("created", decode.optional(decode.int))
+    use error <- decode.field("error", decode.string)
+    decode.success(process_tree.Entry(pid, parent, image, created, error))
   }
   let entries = decoded(probe, "processes", [], decode.list(decoder), 5000)
-  descendants_loop(entries, list.unique(roots))
-}
-
-fn descendants_loop(
-  entries: List(ProcessEntry),
-  found: List(Int),
-) -> List(Int) {
-  let next =
-    entries
-    |> list.filter(fn(p) { list.contains(found, p.parent) })
-    |> list.map(fn(p) { p.pid })
-    |> list.append(found)
-    |> list.unique
-  case list.length(next) == list.length(found) {
-    True -> found
-    False -> descendants_loop(entries, next)
+  case process_tree.descendants(entries, roots) {
+    Ok(found) -> found
+    Error(_) if attempts > 1 -> {
+      system.sleep(100)
+      read_process_tree(probe, roots, attempts - 1)
+    }
+    Error(message) -> panic as message
   }
 }
 
@@ -511,6 +528,25 @@ pub fn capture(probe: Probe, window: Window, path: String) -> Nil {
 
 pub fn open_process(probe: Probe, pid: Int) -> Int {
   decoded(probe, "open_process", [#("pid", json.int(pid))], decode.int, 5000)
+}
+
+pub fn process_identity(probe: Probe, handle: Int) -> ProcessIdentity {
+  let decoder = {
+    use pid <- decode.field("pid", decode.int)
+    use parent <- decode.field("parent", decode.optional(decode.int))
+    use image <- decode.field("image", decode.optional(decode.string))
+    use created <- decode.field("created", decode.optional(decode.int))
+    use status <- decode.field("status", decode.int)
+    use error <- decode.field("error", decode.string)
+    decode.success(ProcessIdentity(pid, parent, image, created, status, error))
+  }
+  decoded(
+    probe,
+    "process_identity",
+    [#("handle", json.int(handle))],
+    decoder,
+    5000,
+  )
 }
 
 pub fn wait_handle(probe: Probe, handle: Int, timeout: Int) -> Int {
