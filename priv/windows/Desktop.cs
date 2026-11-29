@@ -874,7 +874,7 @@ internal sealed class DesktopContext : ApplicationContext
                 {
                     dialog.Title = "Save your subscriptions file";
                     dialog.Filter = "Text files (*.txt)|*.txt";
-                    dialog.DefaultExt = "txt"; dialog.AddExtension = true; dialog.OverwritePrompt = true;
+                    dialog.DefaultExt = "txt"; dialog.AddExtension = true; dialog.OverwritePrompt = false;
                     dialog.FileName = "subscriptions.txt";
                     dialog.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
                     if (dialog.ShowDialog(panel) == DialogResult.OK && !quitting)
@@ -882,15 +882,30 @@ internal sealed class DesktopContext : ApplicationContext
                         string path = Installation.FullPath(dialog.FileName);
                         if (Installation.Within(path, installation.StateDirectory) || Installation.Within(path, installation.Root))
                             throw new InvalidOperationException("Choose a folder such as Documents for your editable copy. Video Puller's internal files are managed automatically.");
-                        File.WriteAllText(path, text, new UTF8Encoding(false));
-                        saved = true;
-                        log.Write("Saved subscriptions copy: " + path);
-                        ProcessStartInfo notepad = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe"));
-                        notepad.Arguments = "\"" + path + "\"";
-                        notepad.UseShellExecute = true;
-                        Process.Start(notepad);
-                        MessageBox.Show(panel, "Edit and save this copy, then choose ‘Import subscriptions.txt’ in Video Puller. Import adds channels to your saved list. Remove subscriptions from the dashboard.",
-                            "Your subscriptions file", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        // Validate private paths before asking to replace a file.
+                        // Own this prompt so Quit can decline its standard IDNO
+                        // button without depending on shell-internal DirectUI.
+                        bool overwrite = File.Exists(path);
+                        if (quitting) return;
+                        DialogResult choice = overwrite
+                            ? MessageBox.Show(panel, "Replace this editable copy with your saved subscriptions?\n\n" + path,
+                                "Replace subscriptions file?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
+                            : DialogResult.Yes;
+                        if (!quitting && choice == DialogResult.Yes)
+                        {
+                            // If a new file appeared after selection, fail safely
+                            // instead of replacing it without explicit consent.
+                            using (FileStream copy = new FileStream(path, overwrite ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            using (StreamWriter writer = new StreamWriter(copy, new UTF8Encoding(false))) writer.Write(text);
+                            saved = true;
+                            log.Write("Saved subscriptions copy: " + path);
+                            ProcessStartInfo notepad = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe"));
+                            notepad.Arguments = "\"" + path + "\"";
+                            notepad.UseShellExecute = true;
+                            Process.Start(notepad);
+                            MessageBox.Show(panel, "Edit and save this copy, then choose ‘Import subscriptions.txt’ in Video Puller. Import adds channels to your saved list. Remove subscriptions from the dashboard.",
+                                "Your subscriptions file", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
                     }
                 }
                 if (!quitting) SetState("Ready", "Manage your channels here, then enjoy your videos in Jellyfin.", true, false, "ready");
