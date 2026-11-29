@@ -76,7 +76,8 @@ jobs:
           [IO.Directory]::CreateDirectory($cache) | Out-Null
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $probe = Join-Path $cache 'NativeProbe.exe'
-          & $csc /nologo /optimize+ /target:exe /reference:System.Web.Extensions.dll /reference:System.Drawing.dll "/out:$probe" test/acceptance/support/NativeProbe.cs test/acceptance/support/GleamFixtureHost.cs
+          $sources = @('test\acceptance\support\NativeProbe.cs', 'test\acceptance\support\GleamFixtureHost.cs') | ForEach-Object { (Resolve-Path $_).Path }
+          & $csc /nologo /optimize+ /target:exe /reference:System.Web.Extensions.dll /reference:System.Drawing.dll "/out:$probe" $sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $otp = (& erl -noshell -eval 'io:put_chars(code:root_dir()), halt().' | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
