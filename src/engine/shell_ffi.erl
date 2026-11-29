@@ -113,9 +113,10 @@ open_windows_port(Executable, Args) ->
                         "--", filename:absname(Executable) | Args],
             try
                 Port = open_port({spawn_executable, Helper}, [
-                    {args, HostArgs}, {line, 65536}, exit_status, hide,
+                    {args, ["--stdin-argv"]}, {line, 65536}, exit_status, hide,
                     stderr_to_stdout, eof
                 ]),
+                send_windows_arguments(Port, HostArgs),
                 case windows_ready(Port) of
                     {ok, Identity} ->
                         {os_pid, OsPid} = erlang:port_info(Port, os_pid),
@@ -186,11 +187,40 @@ windows_cleanup({windows, Helper, Directory, Identity}) ->
         {error, Reason} -> erlang:error({windows_process_cleanup_failed, Reason})
     end.
 
+%% OTP's Windows command-line construction does not preserve every empty or
+%% quoted argv element. Send a length-framed UTF-8 argument vector instead;
+%% after this frame the same pipe remains open solely as an ownership lease.
+%% The native helper enforces Windows' child command-line limit after decoding.
+send_windows_arguments(Port, Args) ->
+    try
+        case length(Args) =< 4096 of
+            true -> ok;
+            false -> erlang:error(windows_argument_count_exceeded)
+        end,
+        Encoded = [unicode:characters_to_binary(Argument) || Argument <- Args],
+        Size = 4 + lists:sum([4 + byte_size(Argument) || Argument <- Encoded]),
+        case Size =< 1048576 of
+            true -> ok;
+            false -> erlang:error(windows_argument_frame_too_large)
+        end,
+        Payload = [
+            <<(length(Encoded)):32/little-unsigned>> |
+            [[<<(byte_size(Argument)):32/little-unsigned>>, Argument] || Argument <- Encoded]
+        ],
+        true = erlang:port_command(Port, [<<"VPA1", Size:32/little-unsigned>>, Payload]),
+        ok
+    catch
+        Class:Reason:Stack ->
+            close_port_quietly(Port),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
 windows_control(Helper, Args) ->
     try
         Port = open_port({spawn_executable, Helper}, [
-            {args, Args}, binary, exit_status, hide, stderr_to_stdout, eof
+            {args, ["--stdin-argv"]}, binary, exit_status, hide, stderr_to_stdout, eof
         ]),
+        send_windows_arguments(Port, Args),
         try windows_control_result(Port, erlang:monotonic_time(millisecond) + 30000, <<>>)
         after close_port_quietly(Port)
         end

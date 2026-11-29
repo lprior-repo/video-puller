@@ -6,6 +6,14 @@ param(
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 Assert-VpWindows
+# Windows PowerShell 5.1 redraws download progress frequently enough to dominate
+# large dependency downloads. Log bounded phase messages instead.
+$script:ProgressPreference = 'SilentlyContinue'
+$buildTimer = [Diagnostics.Stopwatch]::StartNew()
+function Write-BuildPhase([string]$Message) {
+    Write-Host ('[build +{0:n1}s] {1}' -f $buildTimer.Elapsed.TotalSeconds, $Message)
+}
+Write-BuildPhase 'Checking build toolchain and source identity'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 if ([string]::IsNullOrEmpty($OutputDirectory)) { $OutputDirectory = Join-Path $repo 'dist\windows' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -46,16 +54,23 @@ function Get-PinnedArtifact($Artifact) {
     $filename = $Artifact.sha256.Substring(0,16) + '-' + ([Uri]$Artifact.url).Segments[-1]
     $destination = Join-Path $DownloadCache $filename
     if (Test-Path -LiteralPath $destination) {
-        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -eq $Artifact.sha256) { return $destination }
+        Write-BuildPhase "Verifying cached $filename"
+        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -eq $Artifact.sha256) {
+            Write-BuildPhase "Reusing SHA-256 verified $filename"
+            return $destination
+        }
         Remove-Item -LiteralPath $destination -Force
     }
     $temporary = "$destination.part"
     try {
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
+                Write-BuildPhase "Downloading $filename (attempt $attempt of 3, timeout 300s)"
                 Invoke-WebRequest -Uri $Artifact.url -OutFile $temporary -UseBasicParsing -TimeoutSec 300
+                Write-BuildPhase ("Downloaded {0:n1} MiB; checking SHA-256 for {1}" -f ((Get-Item -LiteralPath $temporary).Length / 1MB), $filename)
                 break
             } catch {
+                Write-BuildPhase "Download attempt $attempt failed for $filename"
                 if ($attempt -eq 3) { throw }
                 Start-Sleep -Seconds (2 * $attempt)
             }
@@ -64,6 +79,7 @@ function Get-PinnedArtifact($Artifact) {
             throw "SHA-256 mismatch for $($Artifact.url); no fallback download is permitted."
         }
         Move-Item -LiteralPath $temporary -Destination $destination
+        Write-BuildPhase "Verified and cached $filename"
         return $destination
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
@@ -73,6 +89,7 @@ $esqliteConfig = $null
 try {
     Push-Location $repo
     try {
+        Write-BuildPhase 'Downloading Gleam dependencies and compiling native SQLite'
         Invoke-VpChecked 'gleam' @('deps', 'download')
         $esqlite = Join-Path $repo 'build\packages\esqlite'
         $esqliteConfig = Join-Path $esqlite 'rebar.config.script'
@@ -96,12 +113,14 @@ try {
         Push-Location $work
         try { Invoke-VpChecked 'cl.exe' $clArgs } finally { Pop-Location }
         [IO.File]::WriteAllText($esqliteConfig, '[{minimum_otp_vsn, "22.0"}, {erl_opts, [debug_info]}].', [Text.UTF8Encoding]::new($false))
+        Write-BuildPhase 'Checking and exporting Erlang shipment'
         Invoke-VpChecked 'gleam' @('check')
         Invoke-VpChecked 'gleam' @('export', 'erlang-shipment')
     } finally {
         if ($null -ne $originalRebar) { [IO.File]::WriteAllBytes($esqliteConfig, $originalRebar) }
         Pop-Location
     }
+    Write-BuildPhase 'Copying shipment and compiling Windows helpers'
     [IO.Directory]::CreateDirectory($packagePath) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repo 'build\erlang-shipment') -Destination (Join-Path $packagePath 'shipment') -Recurse
     if (-not (Test-Path -LiteralPath (Join-Path $packagePath 'shipment\entrypoint.ps1'))) { throw 'Gleam did not export its Windows entrypoint.' }
@@ -115,9 +134,12 @@ try {
     Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:exe', '/platform:anycpu',
         ('/out:' + (Join-Path $platformDir 'vp-platform.exe')), (Join-Path $repo 'priv\windows\Platform.cs'))
     $runtimeExtract = Join-Path $work 'otp'
-    [IO.Compression.ZipFile]::ExtractToDirectory((Get-PinnedArtifact $lock.artifacts.erlang), $runtimeExtract)
+    $runtimeArchive = Get-PinnedArtifact $lock.artifacts.erlang
+    Write-BuildPhase 'Extracting pinned Erlang runtime'
+    [IO.Compression.ZipFile]::ExtractToDirectory($runtimeArchive, $runtimeExtract)
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeExtract 'bin\erl.exe')) -or
         -not (Test-Path -LiteralPath (Join-Path $runtimeExtract 'vc_redist.exe'))) { throw 'Unexpected OTP archive layout.' }
+    Write-BuildPhase 'Copying and smoke-testing relocatable Erlang runtime'
     Copy-Item -LiteralPath $runtimeExtract -Destination (Join-Path $packagePath 'runtime') -Recurse
     $runtime = Join-Path $packagePath 'runtime'
     # OTP 28 discovers its runtime relative to erl.exe when no legacy erl.ini exists.
@@ -126,10 +148,14 @@ try {
     Copy-Item -LiteralPath (Get-PinnedArtifact $lock.artifacts.ytdl_sub) -Destination (Join-Path $toolsPath 'ytdl-sub.exe')
     Copy-Item -LiteralPath (Get-PinnedArtifact $lock.artifacts.yt_dlp) -Destination (Join-Path $toolsPath 'yt-dlp.exe')
     $denoExtract = Join-Path $work 'deno'
-    [IO.Compression.ZipFile]::ExtractToDirectory((Get-PinnedArtifact $lock.artifacts.deno), $denoExtract)
+    $denoArchive = Get-PinnedArtifact $lock.artifacts.deno
+    Write-BuildPhase 'Extracting pinned Deno runtime'
+    [IO.Compression.ZipFile]::ExtractToDirectory($denoArchive, $denoExtract)
     Copy-Item -LiteralPath (Join-Path $denoExtract 'deno.exe') -Destination $toolsPath
     $ffmpegExtract = Join-Path $work 'ffmpeg'
-    [IO.Compression.ZipFile]::ExtractToDirectory((Get-PinnedArtifact $lock.artifacts.ffmpeg), $ffmpegExtract)
+    $ffmpegArchive = Get-PinnedArtifact $lock.artifacts.ffmpeg
+    Write-BuildPhase 'Extracting pinned FFmpeg tools'
+    [IO.Compression.ZipFile]::ExtractToDirectory($ffmpegArchive, $ffmpegExtract)
     $ffmpeg = @(Get-ChildItem -LiteralPath $ffmpegExtract -Recurse -Filter ffmpeg.exe)
     if ($ffmpeg.Count -ne 1) { throw 'Unexpected FFmpeg archive layout.' }
     Copy-Item -LiteralPath $ffmpeg[0].FullName -Destination $toolsPath
@@ -138,6 +164,7 @@ try {
     [IO.Directory]::CreateDirectory($notices) | Out-Null
     Get-ChildItem -LiteralPath $ffmpeg[0].Directory.Parent.FullName -Force |
         Where-Object { $_.Name -ne 'bin' } | Copy-Item -Destination $notices -Recurse
+    Write-BuildPhase 'Copying launchers, documentation, and notices'
     foreach ($file in @('common.ps1','run.ps1','shipment-host.ps1','stop.ps1','install.ps1','uninstall.ps1','VideoPuller.ps1','channels.txt','dependencies.lock.json')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $packagePath
     }
@@ -145,6 +172,7 @@ try {
     foreach ($file in @('LICENSE', 'LICENSE.md', 'COPYING')) {
         if (Test-Path -LiteralPath (Join-Path $repo $file)) { Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $packagePath }
     }
+    Write-BuildPhase 'Hashing package files'
     $files = @(Get-ChildItem -LiteralPath $packagePath -Recurse -File | Sort-Object FullName | ForEach-Object {
         [ordered]@{ path = $_.FullName.Substring($packagePath.Length + 1).Replace('\','/');
             sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -153,14 +181,20 @@ try {
         schema_version = 1; platform = 'windows-x64'; release_id = $releaseId; source_commit = $commit
         gleam = $gleamVersion; erlang = $otpVersion; files = $files
     })
+    Write-BuildPhase ("Verifying integrity manifest ({0} files)" -f $files.Count)
     Test-VpPackage $packagePath | Out-Null
     if (-not $SkipArchive) {
         $zip = Join-Path $OutputDirectory ($releaseId + '-windows-x64.zip')
+        Write-BuildPhase 'Compressing package ZIP'
         [IO.Compression.ZipFile]::CreateFromDirectory($packagePath, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+        Write-BuildPhase ("Hashing package ZIP ({0:n1} MiB)" -f ((Get-Item -LiteralPath $zip).Length / 1MB))
         $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText("$zip.sha256", "$hash  $([IO.Path]::GetFileName($zip))`n", [Text.UTF8Encoding]::new($false))
     }
-    Write-Host "Built package: $packagePath"
+    Write-BuildPhase "Built package: $packagePath"
 } finally {
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    if (Test-Path -LiteralPath $work) {
+        Write-BuildPhase 'Removing temporary build files'
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
 }

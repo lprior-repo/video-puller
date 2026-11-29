@@ -36,22 +36,41 @@ jobs:
       - name: Check PowerShell syntax and dependency lock
         shell: powershell
         run: python -m unittest discover -s deploy/tests -p 'test_windows_manifest.py' -v
+      - name: Restore pinned dependency downloads
+        id: download_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/vp-download-cache
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/dependencies.lock.json') }}
       - name: Build native Windows shipment and pinned runtime
+        id: build
         shell: powershell
-        run: .\deploy\windows\build.ps1 -OutputDirectory "$env:RUNNER_TEMP\vp-dist"
+        run: .\deploy\windows\build.ps1 -OutputDirectory "$env:RUNNER_TEMP\vp-dist" -DownloadCache "$env:RUNNER_TEMP\vp-download-cache"
+      - name: Save verified dependency downloads
+        uses: actions/cache/save@v4
+        if: ${{ steps.build.outcome == 'success' && steps.download_cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/vp-download-cache
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/dependencies.lock.json') }}
       - name: Native process isolation and cancellation tests
+        id: process_tests
         shell: powershell
         run: |
           $env:VIDEO_PULLER_PROCESS_HELPER = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64\tools\vp-process.exe"
           python -m unittest discover -s test/windows -p 'test_process_host.py' -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install, launch, persist, restart, and uninstall real package
+        id: runtime_tests
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
         shell: powershell
         run: |
           $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
           python -m unittest discover -s deploy/tests -p 'test_windows_runtime.py' -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish verified package artifact
+        if: ${{ success() && steps.process_tests.outcome == 'success' && steps.runtime_tests.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: video-puller-windows-x64

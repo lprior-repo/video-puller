@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -228,18 +229,41 @@ class ProcessHostTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["console"])
 
+    def test_argument_frame_rejects_truncation_bad_utf8_and_extra_data(self):
+        def frame(payload):
+            return b"VPA1" + struct.pack("<I", len(payload)) + payload
+
+        invalid = [
+            b"bad frame",
+            b"VPA1" + struct.pack("<I", 1048577),
+            b"VPA1" + struct.pack("<I", 12) + b"short",
+            frame(struct.pack("<II", 1, 1) + b"\xff"),
+            frame(struct.pack("<II", 1, 1) + b"\0"),
+            frame(struct.pack("<II", 1, 3) + b"run" + b"extra"),
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload):
+                result = subprocess.run(
+                    [self.helper, "--stdin-argv"], input=payload,
+                    capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 125)
+                self.assertNotIn(b"VP_PROCESS_V1", result.stdout)
+
     @staticmethod
     def erlang_binary(value):
         return "<<" + ",".join(str(byte) for byte in str(value).encode("utf-8")) + ">>"
 
     def erlang(self, expression):
         return subprocess.run(
-            [self.erl, "-noshell", "-pa", self.erlang_build.name, "-eval", expression],
+            [self.erl, "-noshell", "-pa", self.erlang_build.name, "-eval",
+             "io:setopts(standard_io,[{encoding,unicode}])," + expression],
             capture_output=True, text=True, encoding="utf-8", env=self.environment, timeout=45,
         )
 
     def test_erlang_adapter_consumes_receipt_and_preserves_output(self):
-        arguments = [str(FIXTURE), "echo", "", 'a\\"b', "ü nicode", "& no-shell"]
+        arguments = [str(FIXTURE), "echo", "", 'a\\"b', "ü nicode", "漢字 ☃", "& no-shell",
+                     'two "quoted words"', "trailing\\\\", "line\nbreak", "tab\tvalue", ""]
         expression = (
             "{ok,P}=shell_ffi:open_streaming_port(" + self.erlang_binary(sys.executable) + ",[" +
             ",".join(self.erlang_binary(argument) for argument in arguments) + "]),"

@@ -22,6 +22,7 @@ internal static class ProcessHost
     private const uint CancelExit = 130;
     private const int CleanupMilliseconds = 10000;
     private static Stopwatch controlClock;
+    private static Stream argumentInput;
 
     private sealed class Options
     {
@@ -51,6 +52,11 @@ internal static class ProcessHost
         try
         {
             Console.OutputEncoding = new UTF8Encoding(false);
+            if (arguments.Length == 1 && arguments[0] == "--stdin-argv")
+            {
+                argumentInput = Console.OpenStandardInput();
+                arguments = ReadArgumentFrame(argumentInput);
+            }
             Options options = Parse(arguments);
             if (Environment.OSVersion.Platform != PlatformID.Win32NT)
                 throw new InvalidOperationException("the process host requires Windows");
@@ -101,6 +107,58 @@ internal static class ProcessHost
         }
     }
 
+    private static string[] ReadArgumentFrame(Stream input)
+    {
+        byte[] header = ReadExactly(input, 8);
+        if (header[0] != 'V' || header[1] != 'P' || header[2] != 'A' || header[3] != '1')
+            throw new InvalidOperationException("invalid process argument frame");
+        uint length = ReadUInt32(header, 4);
+        if (length < 4 || length > 1048576)
+            throw new InvalidOperationException("process argument frame exceeds its limit");
+        byte[] payload = ReadExactly(input, checked((int)length));
+        uint count = ReadUInt32(payload, 0);
+        if (count == 0 || count > 4096)
+            throw new InvalidOperationException("invalid process argument count");
+        string[] arguments = new string[count];
+        int offset = 4;
+        UTF8Encoding utf8 = new UTF8Encoding(false, true);
+        for (int index = 0; index < arguments.Length; index++)
+        {
+            if (payload.Length - offset < 4)
+                throw new InvalidOperationException("truncated process argument frame");
+            uint size = ReadUInt32(payload, offset);
+            offset += 4;
+            if (size > payload.Length - offset)
+                throw new InvalidOperationException("invalid process argument length");
+            arguments[index] = utf8.GetString(payload, offset, (int)size);
+            if (arguments[index].IndexOf('\0') >= 0)
+                throw new InvalidOperationException("NUL in process argument frame");
+            offset += (int)size;
+        }
+        if (offset != payload.Length)
+            throw new InvalidOperationException("extra data in process argument frame");
+        return arguments;
+    }
+
+    private static byte[] ReadExactly(Stream input, int length)
+    {
+        byte[] result = new byte[length];
+        int offset = 0;
+        while (offset < result.Length)
+        {
+            int received = input.Read(result, offset, result.Length - offset);
+            if (received == 0) throw new EndOfStreamException("process argument pipe closed before the complete frame");
+            offset += received;
+        }
+        return result;
+    }
+
+    private static uint ReadUInt32(byte[] bytes, int offset)
+    {
+        return (uint)bytes[offset] | ((uint)bytes[offset + 1] << 8) |
+            ((uint)bytes[offset + 2] << 16) | ((uint)bytes[offset + 3] << 24);
+    }
+
     private static Options Parse(string[] arguments)
     {
         if (arguments.Length == 0) throw new ArgumentException("a command is required");
@@ -149,7 +207,7 @@ internal static class ProcessHost
         {
             Thread input = new Thread(delegate()
             {
-                try { Console.OpenStandardInput().ReadByte(); }
+                try { (argumentInput ?? Console.OpenStandardInput()).ReadByte(); }
                 catch (IOException) { }
                 finally { cancelled.Set(); }
             });
