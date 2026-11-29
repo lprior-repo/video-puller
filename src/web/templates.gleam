@@ -35,17 +35,28 @@ pub fn layout(page_title: String, content: Element(a)) -> String {
         name("viewport"),
         attribute("content", "width=device-width, initial-scale=1.0"),
       ]),
-      title([], "GleanDown - " <> page_title),
+      title([], app_name() <> " - " <> page_title),
       link([
         attribute("rel", "stylesheet"),
         href("/static/styles.css"),
       ]),
       style([], inline_styles()),
     ]),
-    body([class("min-h-screen bg-gray-900 text-gray-100 flex-layout")], [
-      sidebar(page_title),
-      main([class("main-content flex-grow px-4 py-8")], [content]),
-    ]),
+    body(
+      [
+        class(
+          "min-h-screen bg-gray-900 text-gray-100 flex-layout"
+          <> case media_server.from_env() {
+            Ok(media_server.Jellyfin) -> " app-jellyfin"
+            _ -> ""
+          },
+        ),
+      ],
+      [
+        sidebar(page_title),
+        main([class("main-content flex-grow px-4 py-8")], [content]),
+      ],
+    ),
   ])
   |> element.to_document_string
 }
@@ -152,6 +163,11 @@ fn inline_styles() -> String {
     background-color: rgba(255, 0, 160, 0.15);
     border-left: 3px solid #FF00A0;
   }
+
+  .app-jellyfin .nav-sidebar { background-color: #111725; border-right-color: #30384b; }
+  .app-jellyfin .nav-logo { color: #eef1fa; }
+  .app-jellyfin .nav-item:hover { background-color: #242c3e; }
+  .app-jellyfin .nav-item.active { color: #c7b5f4; background-color: #302a46; border-left-color: #b49aef; }
 
   .main-content {
     overflow-y: auto;
@@ -546,14 +562,38 @@ fn inline_styles() -> String {
 
 /// Sidebar navigation component
 fn sidebar(page_title: String) -> Element(a) {
+  let links = case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> [
+      sidebar_link("/subscriptions", "Your library", "Your library", page_title),
+      sidebar_link("/download", "Download", "Download a video", page_title),
+      sidebar_link("/queue", "Queue", "Download queue", page_title),
+      sidebar_link("/history", "History", "History", page_title),
+      sidebar_link("/settings", "Settings", "Advanced settings", page_title),
+    ]
+    _ -> [
+      sidebar_link("/download", "Download", "Download", page_title),
+      sidebar_link("/queue", "Queue", "Queue", page_title),
+      sidebar_link(
+        "/subscriptions",
+        "Subscriptions",
+        "Subscriptions",
+        page_title,
+      ),
+      sidebar_link("/history", "History", "History", page_title),
+      sidebar_link("/settings", "Settings", "Settings", page_title),
+    ]
+  }
   nav([class("nav-sidebar")], [
-    div([class("nav-logo")], [text("GleanDown")]),
-    sidebar_link("/download", "Download", "Download", page_title),
-    sidebar_link("/queue", "Queue", "Queue", page_title),
-    sidebar_link("/subscriptions", "Subscriptions", "Subscriptions", page_title),
-    sidebar_link("/history", "History", "History", page_title),
-    sidebar_link("/settings", "Settings", "Settings", page_title),
+    div([class("nav-logo")], [text(app_name())]),
+    ..links
   ])
+}
+
+fn app_name() -> String {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> "Video Puller"
+    _ -> "GleanDown"
+  }
 }
 
 fn sidebar_link(
@@ -1489,7 +1529,7 @@ fn media_server_name() -> String {
   }
 }
 
-fn watched_cleanup_note() -> String {
+pub fn watched_cleanup_note() -> String {
   let behavior = case media_server.from_env() {
     Ok(media_server.Jellyfin) ->
       case jellyfin.delete_watched_enabled() {
@@ -1504,7 +1544,7 @@ fn watched_cleanup_note() -> String {
   <> " Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again."
 }
 
-fn channel_import_form() -> Element(a) {
+pub fn channel_import_form() -> Element(a) {
   form(
     [
       class("channel-import-form"),
@@ -1591,7 +1631,7 @@ pub fn channel_import_result(
   ])
 }
 
-fn subscription_live_refresh_script() -> String {
+pub fn subscription_live_refresh_script() -> String {
   "
   (function(){
     const live = document.getElementById('subscription-live');
@@ -1683,7 +1723,7 @@ pub fn subscription_live_fragment(
 
 /// Compact shell for the rich feed, loaded separately so metadata and library
 /// traversal cannot delay navigation or the four-second status refresh.
-fn subscription_feed_placeholder(library_count: Int) -> Element(a) {
+pub fn subscription_feed_placeholder(library_count: Int) -> Element(a) {
   div(
     [
       attribute("id", "subscription-feed"),
@@ -1709,7 +1749,7 @@ pub fn subscription_feed_fragment(
   )
 }
 
-fn subscription_progress_summary(
+pub fn subscription_progress_summary(
   progress: List(Snapshot),
   poll_running: Bool,
 ) -> Element(a) {
@@ -1935,7 +1975,7 @@ fn subscription_status_banner(status: SubscriptionStatus) -> Element(a) {
 }
 
 /// Subscription settings form
-fn subscription_settings_form(
+pub fn subscription_settings_form(
   config: SubscriptionConfig,
   settings: Settings,
 ) -> Element(a) {

@@ -34,6 +34,36 @@ function Write-VpJson([string]$Path, $Value) {
     }
 }
 
+function Stop-VpDesktop([string]$InstallRoot) {
+    $desktop = Join-Path $InstallRoot 'VideoPuller.exe'
+    if (-not (Test-Path -LiteralPath $desktop)) { return }
+    $control = Start-Process -FilePath $desktop -ArgumentList '--quit' -PassThru
+    try {
+        if (-not $control.WaitForExit(60000)) {
+            $control.Kill()
+            throw 'Video Puller did not close in time. Close its tray app and retry.'
+        }
+        if ($control.ExitCode -ne 0) { throw 'Video Puller could not stop safely. Close its tray app and retry.' }
+    } finally { $control.Dispose() }
+    # Windows can retain the image briefly while the tray's final thread exits.
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        try {
+            $image = [IO.File]::Open($desktop, 'Open', 'Read', 'None')
+            $image.Dispose()
+            return
+        } catch {
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Video Puller is still closing. Retry in a moment.' }
+            Start-Sleep -Milliseconds 100
+        }
+    } while ($true)
+}
+
+function Test-VpOwnedShortcut($Shortcut, [string]$InstallRoot) {
+    return $Shortcut.TargetPath.Equals((Join-Path $InstallRoot 'VideoPuller.exe'), [StringComparison]::OrdinalIgnoreCase) -or
+        $Shortcut.Arguments.IndexOf((Join-Path $InstallRoot 'VideoPuller.ps1'), [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
 function Get-VpFullPath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.Path]::IsPathRooted($Path)) {
         throw "An absolute Windows path is required: $Path"
@@ -117,7 +147,7 @@ function Test-VpPackage([string]$PackageDirectory) {
     }
     foreach ($required in @('run.ps1', 'common.ps1', 'shipment-host.ps1', 'shipment\entrypoint.ps1', 'runtime\bin\erl.exe', 'runtime\vc_redist.exe',
         'tools\ytdl-sub.exe', 'tools\yt-dlp.exe', 'tools\ffmpeg.exe', 'tools\ffprobe.exe',
-        'tools\deno.exe', 'tools\vp-process.exe', 'shipment\video_puller\priv\windows\vp-platform.exe')) {
+        'tools\deno.exe', 'tools\vp-process.exe', 'tools\vp-desktop.exe', 'shipment\video_puller\priv\windows\vp-platform.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $root $required) -PathType Leaf)) {
             throw "Incomplete Windows package: $required"
         }

@@ -2,6 +2,11 @@ name: Windows package
 
 on:
   workflow_dispatch:
+    inputs:
+      portable_zip:
+        description: Also publish the developer portable ZIP
+        type: boolean
+        default: false
   push:
     branches: [windows-jellyfin]
   pull_request:
@@ -12,7 +17,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Read toolchain pins
@@ -33,29 +38,43 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Check PowerShell syntax and dependency lock
+      - name: Check PowerShell, dependency pins, and immutable release publishing
         shell: powershell
-        run: python -m unittest discover -s deploy/tests -p 'test_windows_manifest.py' -v
+        run: |
+          python -m unittest discover -s deploy/tests -p 'test_windows_manifest.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s deploy/tests -p 'test_windows_publish.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Restore pinned dependency downloads
         id: download_cache
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/vp-download-cache
-          key: windows-x64-pinned-${{ hashFiles('deploy/windows/dependencies.lock.json') }}
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/*dependencies.lock.json') }}
       - name: Build native Windows shipment and pinned runtime
         id: build
         shell: powershell
-        run: .\deploy\windows\build.ps1 -OutputDirectory "$env:RUNNER_TEMP\vp-dist" -DownloadCache "$env:RUNNER_TEMP\vp-download-cache"
+        env:
+          VP_PORTABLE_ZIP: ${{ inputs.portable_zip || false }}
+        run: |
+          $options = @{ OutputDirectory = "$env:RUNNER_TEMP\vp-dist"; DownloadCache = "$env:RUNNER_TEMP\vp-download-cache" }
+          if ($env:VP_PORTABLE_ZIP -ne 'true') { $options.SkipArchive = $true }
+          .\deploy\windows\build.ps1 @options
+      - name: Build one-file Setup.exe with official Jellyfin installer
+        id: setup_build
+        shell: powershell
+        run: .\deploy\windows\build-setup.ps1 -PackageDirectory "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64" -OutputDirectory "$env:RUNNER_TEMP\vp-dist" -DownloadCache "$env:RUNNER_TEMP\vp-download-cache"
       - name: Save verified dependency downloads
         uses: actions/cache/save@v4
-        if: ${{ steps.build.outcome == 'success' && steps.download_cache.outputs.cache-hit != 'true' }}
+        if: ${{ steps.setup_build.outcome == 'success' && steps.download_cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/vp-download-cache
-          key: windows-x64-pinned-${{ hashFiles('deploy/windows/dependencies.lock.json') }}
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/*dependencies.lock.json') }}
       - name: Native process isolation and cancellation tests
         id: process_tests
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
         shell: powershell
         run: |
           $env:VIDEO_PULLER_PROCESS_HELPER = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64\tools\vp-process.exe"
@@ -69,12 +88,84 @@ jobs:
           $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
           python -m unittest discover -s deploy/tests -p 'test_windows_runtime.py' -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Publish verified package artifact
-        if: ${{ success() && steps.process_tests.outcome == 'success' && steps.runtime_tests.outcome == 'success' }}
+      - name: Desktop launcher lifecycle and first-run popup
+        id: desktop_tests
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          $env:VIDEO_PULLER_DESKTOP_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-desktop-captures"
+          python -m unittest discover -s test/windows -p 'test_desktop.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Setup wizard, running upgrade, Jellyfin launch, and preserving uninstall
+        id: setup_tests
+        if: ${{ always() && !cancelled() && steps.setup_build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_SETUP = "$env:RUNNER_TEMP\vp-dist\VideoPuller-Setup.exe"
+          $env:VIDEO_PULLER_SETUP_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-setup-captures"
+          python -m unittest discover -s deploy/tests -p 'test_windows_setup*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: First-run dashboard in real Microsoft Edge
+        id: ui_tests
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          python -m pip install playwright==1.62.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          $env:VIDEO_PULLER_UI_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-ui-screenshots"
+          python -m unittest discover -s test/windows -p 'test_dashboard_browser.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload setup and desktop screenshots
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-screenshots
+          path: |
+            ${{ runner.temp }}/vp-desktop-captures/*.png
+            ${{ runner.temp }}/vp-setup-captures/*.png
+            ${{ runner.temp }}/vp-ui-screenshots/*.png
+          if-no-files-found: ignore
+      - name: Publish verified Setup artifact
+        if: ${{ success() && steps.process_tests.outcome == 'success' && steps.runtime_tests.outcome == 'success' && steps.desktop_tests.outcome == 'success' && steps.setup_tests.outcome == 'success' && steps.ui_tests.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-puller-setup-windows-x64
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/vp-dist/VideoPuller-Setup.exe
+            ${{ runner.temp }}/vp-dist/VideoPuller-Setup.exe.sha256
+          if-no-files-found: error
+      - name: Publish optional developer portable ZIP
+        if: ${{ success() && inputs.portable_zip }}
         uses: actions/upload-artifact@v4
         with:
           name: video-puller-windows-x64
+          compression-level: 0
           path: |
-            ${{ runner.temp }}/vp-dist/*.zip
-            ${{ runner.temp }}/vp-dist/*.sha256
+            ${{ runner.temp }}/vp-dist/win-*.zip
+            ${{ runner.temp }}/vp-dist/win-*.zip.sha256
           if-no-files-found: error
+
+  publish:
+    needs: windows
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/windows-jellyfin' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: video-puller-setup-windows-x64
+          path: verified-setup
+      - name: Publish immutable Windows preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+        run: python3 deploy/windows/publish_release.py verified-setup

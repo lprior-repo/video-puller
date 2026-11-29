@@ -34,6 +34,21 @@ class WindowsBuildInputsTest(unittest.TestCase):
         lines = (WINDOWS / "channels.txt").read_text().splitlines()
         self.assertFalse([line for line in lines if line.strip() and not line.lstrip().startswith("#")])
 
+    def test_setup_compiler_and_jellyfin_use_pinned_official_downloads(self):
+        lock = json.loads((WINDOWS / "setup-dependencies.lock.json").read_text())
+        self.assertEqual(lock["schema_version"], 1)
+        self.assertEqual(set(lock["artifacts"]), {"inno_setup", "jellyfin"})
+        for artifact in lock["artifacts"].values():
+            self.assertRegex(artifact["sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotIn("latest", artifact["url"])
+            self.assertTrue(artifact["url"].endswith(".exe"))
+        compiler = lock["artifacts"]["inno_setup"]
+        self.assertEqual(compiler["url"], "https://github.com/jrsoftware/issrc/releases/download/is-" +
+                         compiler["version"].replace(".", "_") + "/innosetup-" + compiler["version"] + "-x64.exe")
+        jellyfin = lock["artifacts"]["jellyfin"]
+        self.assertEqual(jellyfin["url"], "https://repo.jellyfin.org/files/server/windows/stable/v" +
+                         jellyfin["version"] + "/amd64/jellyfin_" + jellyfin["version"] + "_windows-x64.exe")
+
     def test_powershell_scripts_parse_with_native_parser(self):
         powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
         if not powershell:

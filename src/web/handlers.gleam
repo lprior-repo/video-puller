@@ -19,6 +19,8 @@ import engine/youtube_session
 import engine/ytdl_sub
 import engine/ytdlp
 import envoy
+import gleam/bit_array
+import gleam/bytes_tree
 import gleam/erlang/process
 import gleam/http/request
 import gleam/int
@@ -37,6 +39,7 @@ import lustre/attribute.{class}
 import lustre/element.{type Element, text, to_document_string}
 import lustre/element/html.{a, div, h2, li, p, ul}
 import simplifile
+import web/jellyfin_setup
 import web/library_feed
 import web/middleware.{type Context, html_response, json_response, redirect}
 import web/templates
@@ -807,7 +810,15 @@ fn get_timestamp() -> Int {
 // =============================================================================
 
 /// Subscriptions page handler - shows subscription settings and recent videos
-pub fn subscriptions(_req: Request, ctx: Context) -> Response {
+pub fn subscriptions(req: Request, ctx: Context) -> Response {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      render_jellyfin_setup(ctx, 200, setup_notice(req), None)
+    _ -> legacy_subscriptions(ctx)
+  }
+}
+
+fn legacy_subscriptions(ctx: Context) -> Response {
   let layout = ytdl_sub.layout_from_env()
   // Load subscription config
   let config = case subscription_repo.get_config(ctx.db) {
@@ -835,17 +846,160 @@ pub fn subscriptions(_req: Request, ctx: Context) -> Response {
   |> html_response(200, _)
 }
 
+fn render_jellyfin_setup(
+  ctx: Context,
+  status_code: Int,
+  notice: Option(jellyfin_setup.Notice),
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  render_jellyfin_setup_with_upload(ctx, status_code, notice, draft, None)
+}
+
+fn render_jellyfin_setup_with_upload(
+  ctx: Context,
+  status_code: Int,
+  notice: Option(jellyfin_setup.Notice),
+  draft: Option(jellyfin_setup.Draft),
+  upload_error: Option(jellyfin_setup.UploadError),
+) -> Response {
+  let layout = ytdl_sub.layout_from_env()
+  let config =
+    subscription_repo.get_config(ctx.db)
+    |> result.unwrap(subscription_types.default_config())
+  let draft =
+    option.unwrap(draft, jellyfin_setup.Draft("", "", !config.enabled))
+  let state =
+    jellyfin_setup.State(
+      channels: channel_import.read_desired_channels(layout.channels_file),
+      notice: notice,
+      draft: draft,
+      scheduler_available: case ctx.subscription_manager {
+        Some(manager) -> process.subject_owner(manager) |> result.is_ok
+        None -> False
+      },
+      upload_error: upload_error,
+    )
+  templates.layout(
+    "Your library",
+    jellyfin_setup.page(
+      config,
+      get_subscription_status(ctx),
+      layout.library_dir,
+      subscription_settings.load(),
+      get_ytdlp_version(),
+      plex_library_url(),
+      subscription_progress.read_snapshots(layout.root),
+      subscription_repo.count_downloaded(ctx.db) |> result.unwrap(0),
+      state,
+    ),
+  )
+  |> html_response(status_code, _)
+}
+
+fn setup_notice(req: Request) -> Option(jellyfin_setup.Notice) {
+  let notice =
+    wisp.get_query(req)
+    |> list.key_find("notice")
+    |> result.unwrap("")
+  case notice {
+    "channel-added" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel saved",
+        "It is now in your saved subscriptions. You can add another channel below.",
+      ))
+    "channel-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel saved · downloads enabled",
+        "Video Puller has been asked to check your channels. Progress appears below when the check starts.",
+      ))
+    "already-following" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Attention,
+        "You already follow this channel",
+        "Your saved list is unchanged. Add a different channel, or check your downloads below.",
+      ))
+    "file-imported" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Subscriptions imported",
+        "New entries were added to your saved list. Existing subscriptions were kept and duplicate URLs were skipped.",
+      ))
+    "file-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Subscriptions imported · downloads enabled",
+        "Your existing subscriptions were kept. Video Puller has been asked to check your channels.",
+      ))
+    "nothing-new" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Attention,
+        "These subscriptions are already saved",
+        "The file was valid and contained no new channels. Your existing list is unchanged.",
+      ))
+    "downloads-started" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Automatic downloads enabled",
+        "A channel check has been requested. Completed videos will appear below.",
+      ))
+    "downloads-paused" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Automatic downloads paused",
+        "Future scheduled checks are paused. A check already in progress will finish; your saved channels and videos are kept.",
+      ))
+    "check-requested" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Channel check requested",
+        "Progress will appear below. If a check is already running, it continues without starting another one.",
+      ))
+    "settings-saved" ->
+      Some(jellyfin_setup.Notice(
+        jellyfin_setup.Success,
+        "Settings saved",
+        "Your saved schedule and download preferences are now in use.",
+      ))
+    _ -> None
+  }
+}
+
+fn setup_error(
+  ctx: Context,
+  status_code: Int,
+  title: String,
+  message: String,
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  render_jellyfin_setup(
+    ctx,
+    status_code,
+    Some(jellyfin_setup.Notice(jellyfin_setup.Failure, title, message)),
+    draft,
+  )
+}
+
 /// Small live status fragment; it deliberately performs no library or metadata
 /// traversal and does not replace the independently loaded video grid.
 pub fn subscriptions_live(_req: Request, ctx: Context) -> Response {
   let layout = ytdl_sub.layout_from_env()
   let status = get_subscription_status(ctx)
-  templates.subscription_live_fragment(
-    status,
-    subscription_progress.read_snapshots(layout.root),
-    subscription_repo.count_downloaded(ctx.db)
-      |> result.unwrap(0),
-  )
+  let progress = subscription_progress.read_snapshots(layout.root)
+  let count = subscription_repo.count_downloaded(ctx.db) |> result.unwrap(0)
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) ->
+      jellyfin_setup.live_fragment(
+        status,
+        progress,
+        count,
+        channel_import.read_desired_channels(layout.channels_file)
+          |> result.map(fn(channels) { channels != [] })
+          |> result.unwrap(False),
+      )
+    _ -> templates.subscription_live_fragment(status, progress, count)
+  }
   |> to_document_string
   |> html_response(200, _)
 }
@@ -905,8 +1059,18 @@ pub fn import_subscription_channels(req: Request, ctx: Context) -> Response {
 /// Add one URL to the pending desired channel list without replacing it.
 pub fn add_subscription_channel(req: Request, ctx: Context) -> Response {
   use form_data <- wisp.require_form(req)
-  let url = form_value(form_data.values, "channel_url")
-  let supplied_label = form_value(form_data.values, "channel_label")
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> add_jellyfin_channel(form_data.values, ctx)
+    _ -> add_legacy_subscription_channel(form_data.values, ctx)
+  }
+}
+
+fn add_legacy_subscription_channel(
+  values: List(#(String, String)),
+  ctx: Context,
+) -> Response {
+  let url = form_value(values, "channel_url")
+  let supplied_label = form_value(values, "channel_label")
   case url {
     Error(_) ->
       channel_import_error("Enter a YouTube channel, playlist, or video URL.")
@@ -946,6 +1110,348 @@ pub fn add_subscription_channel(req: Request, ctx: Context) -> Response {
             "Enter one valid YouTube channel, playlist, or video URL.",
           )
       }
+  }
+}
+
+fn add_jellyfin_channel(
+  values: List(#(String, String)),
+  ctx: Context,
+) -> Response {
+  let draft =
+    jellyfin_setup.Draft(
+      form_value(values, "channel_url") |> result.unwrap(""),
+      form_value(values, "channel_label") |> result.unwrap(""),
+      get_form_bool(values, "start_downloads"),
+    )
+  case channel_from_form(draft.url, draft.label) {
+    Error(message) ->
+      setup_error(ctx, 400, "Check the channel details", message, Some(draft))
+    Ok(channel) ->
+      save_added_channels(
+        ctx,
+        [channel],
+        draft.start_downloads,
+        False,
+        Some(draft),
+      )
+  }
+}
+
+/// A single-channel form cannot inject extra rows into the existing text format.
+pub fn channel_from_form(
+  raw_url: String,
+  raw_label: String,
+) -> Result(ytdl_sub.Channel, String) {
+  let url = string.trim(raw_url)
+  let label = string.trim(raw_label)
+  case
+    url == ""
+    || string.length(url) > 2048
+    || string.contains(url, "\n")
+    || string.contains(url, "\r")
+  {
+    True -> Error("Enter one complete YouTube channel, playlist, or video URL.")
+    False ->
+      case
+        string.length(label) > 120
+        || list.any(["\n", "\r", "="], fn(character) {
+          string.contains(label, character)
+        })
+      {
+        True ->
+          Error(
+            "Use a display name of up to 120 characters, without line breaks or =.",
+          )
+        False ->
+          case channel_import.parse_subscription_file(url) {
+            Ok([parsed]) ->
+              Ok(ytdl_sub.Channel(
+                case label {
+                  "" -> parsed.label
+                  _ -> Some(label)
+                },
+                parsed.url,
+              ))
+            _ ->
+              Error(
+                "Use a public YouTube link such as https://www.youtube.com/@channel.",
+              )
+          }
+      }
+  }
+}
+
+/// Download a real text file without adding the commented examples as channels.
+pub fn subscription_file_template(_req: Request, _ctx: Context) -> Response {
+  text_file_response(channel_import.subscription_file_template())
+}
+
+/// Export the actual desired list, falling back to the active list on older installs.
+pub fn export_subscription_channels(_req: Request, _ctx: Context) -> Response {
+  case
+    channel_import.read_desired_channels(
+      ytdl_sub.layout_from_env().channels_file,
+    )
+  {
+    Ok(channels) ->
+      text_file_response(
+        "# Your saved YouTube subscriptions\n# Importing this file adds channels; it never removes existing ones.\n\n"
+        <> channel_import.render_channels(channels),
+      )
+    Error(message) ->
+      templates.layout(
+        "Export subscriptions",
+        templates.error_page(
+          500,
+          "Cannot export saved subscriptions: " <> message,
+        ),
+      )
+      |> html_response(500, _)
+  }
+}
+
+fn text_file_response(content: String) -> Response {
+  wisp.response(200)
+  |> wisp.set_header("content-type", "text/plain; charset=utf-8")
+  |> wisp.set_header("x-content-type-options", "nosniff")
+  |> wisp.set_header("cache-control", "no-store")
+  |> wisp.file_download_from_memory(
+    "subscriptions.txt",
+    bytes_tree.from_string(content),
+  )
+}
+
+/// TXT imports use the existing additive desired-state update, never replacement.
+pub fn upload_subscription_channels(req: Request, ctx: Context) -> Response {
+  let req =
+    req
+    |> wisp.set_max_files_size(channel_import.subscription_file_max_bytes)
+    |> wisp.set_max_body_size(8192)
+  let response =
+    wisp.require_form(req, fn(form_data) {
+      let start_downloads = get_form_bool(form_data.values, "start_downloads")
+      case form_data.files {
+        [#("subscription_file", file)] ->
+          case read_subscription_upload(file) {
+            Ok(channels) ->
+              save_added_channels(ctx, channels, start_downloads, True, None)
+            Error(message) ->
+              setup_upload_error(
+                ctx,
+                400,
+                "The file was not imported",
+                message,
+                Some(start_downloads),
+              )
+          }
+        _ ->
+          setup_upload_error(
+            ctx,
+            400,
+            "Choose a subscriptions file",
+            "Choose one .txt file containing your YouTube links, then import it again.",
+            Some(start_downloads),
+          )
+      }
+    })
+  case response.status {
+    413 ->
+      setup_upload_error(
+        ctx,
+        413,
+        "The file is too large",
+        "Use a subscriptions.txt file smaller than 256 KiB. No channels were imported.",
+        None,
+      )
+    415 ->
+      setup_upload_error(
+        ctx,
+        415,
+        "Choose a subscriptions file",
+        "Use the file picker to upload a UTF-8 .txt file.",
+        None,
+      )
+    _ -> response
+  }
+}
+
+fn setup_upload_error(
+  ctx: Context,
+  status_code: Int,
+  title: String,
+  message: String,
+  start_downloads: Option(Bool),
+) -> Response {
+  render_jellyfin_setup_with_upload(
+    ctx,
+    status_code,
+    Some(jellyfin_setup.Notice(jellyfin_setup.Failure, title, message)),
+    None,
+    Some(jellyfin_setup.UploadError(message, start_downloads)),
+  )
+}
+
+fn read_subscription_upload(
+  file: wisp.UploadedFile,
+) -> Result(List(ytdl_sub.Channel), String) {
+  case string.ends_with(string.lowercase(file.file_name), ".txt") {
+    False ->
+      Error(
+        "Choose a .txt file. In Notepad, save your YouTube links as subscriptions.txt using UTF-8 encoding.",
+      )
+    True -> {
+      use bytes <- result.try(
+        simplifile.read_bits(file.path)
+        |> result.map_error(fn(_) {
+          "The uploaded file could not be read. Choose it again and retry."
+        }),
+      )
+      use content <- result.try(
+        bit_array.to_string(bytes)
+        |> result.map_error(fn(_) {
+          "Save this text file with UTF-8 encoding in Notepad, then import it again. No channels were imported."
+        }),
+      )
+      channel_import.parse_subscription_file(content)
+    }
+  }
+}
+
+fn save_added_channels(
+  ctx: Context,
+  channels: List(ytdl_sub.Channel),
+  start_downloads: Bool,
+  from_file: Bool,
+  draft: Option(jellyfin_setup.Draft),
+) -> Response {
+  case
+    channel_import.add_desired_channels(
+      channels,
+      ytdl_sub.layout_from_env().channels_file,
+    )
+  {
+    Error(message) ->
+      setup_error(
+        ctx,
+        500,
+        "Your subscriptions could not be saved",
+        message,
+        draft,
+      )
+    Ok(ImportSummary(added, _, _)) -> {
+      let enabled = case start_downloads {
+        True -> set_automatic_downloads(ctx, True)
+        False -> Ok(Nil)
+      }
+      case enabled {
+        Error(message) ->
+          setup_error(
+            ctx,
+            503,
+            "Subscriptions saved; downloads could not start",
+            message
+              <> " Your subscriptions are saved. You can use Start automatic downloads after restarting the app.",
+            None,
+          )
+        Ok(_) -> {
+          case added > 0, start_downloads, ctx.subscription_manager {
+            True, _, _ -> reload_subscription_channels(ctx)
+            False, True, Some(manager) ->
+              process.send(manager, subscription_manager.Poll)
+            _, _, _ -> Nil
+          }
+          let notice = case from_file, start_downloads, added > 0 {
+            True, True, _ -> "file-started"
+            True, False, True -> "file-imported"
+            True, False, False -> "nothing-new"
+            False, True, _ -> "channel-started"
+            False, False, True -> "channel-added"
+            False, False, False -> "already-following"
+          }
+          redirect("/subscriptions?notice=" <> notice)
+        }
+      }
+    }
+  }
+}
+
+fn set_automatic_downloads(ctx: Context, enabled: Bool) -> Result(Nil, String) {
+  use manager <- result.try(case ctx.subscription_manager {
+    Some(manager) ->
+      case process.subject_owner(manager) {
+        Ok(_) -> Ok(manager)
+        Error(_) ->
+          Error(
+            "The downloader is not running. Restart Video Puller and try again.",
+          )
+      }
+    None ->
+      Error(
+        "The downloader is not running. Restart Video Puller and try again.",
+      )
+  })
+  use current <- result.try(
+    subscription_repo.get_config(ctx.db)
+    |> result.map_error(fn(_) {
+      "The download schedule could not be read. Try again."
+    }),
+  )
+  let config =
+    subscription_types.SubscriptionConfig(..current, enabled: enabled)
+  use _ <- result.try(
+    subscription_repo.update_config(ctx.db, config, get_timestamp())
+    |> result.map_error(fn(_) {
+      "The download schedule could not be saved. Try again."
+    }),
+  )
+  process.send(manager, subscription_manager.UpdateConfig(config))
+  Ok(Nil)
+}
+
+/// Enable the existing scheduler without resetting its saved interval or scope.
+pub fn start_subscription_downloads(_req: Request, ctx: Context) -> Response {
+  case
+    channel_import.read_desired_channels(
+      ytdl_sub.layout_from_env().channels_file,
+    )
+  {
+    Error(message) ->
+      setup_error(ctx, 400, "Check your saved channels", message, None)
+    Ok([]) ->
+      setup_error(
+        ctx,
+        400,
+        "Add a channel first",
+        "Paste a YouTube link or import your subscriptions.txt file above, then start downloads.",
+        None,
+      )
+    Ok(_) ->
+      case set_automatic_downloads(ctx, True) {
+        Error(message) ->
+          setup_error(ctx, 503, "Downloads could not start", message, None)
+        Ok(_) -> {
+          case ctx.subscription_manager {
+            Some(manager) -> process.send(manager, subscription_manager.Poll)
+            None -> Nil
+          }
+          redirect("/subscriptions?notice=downloads-started")
+        }
+      }
+  }
+}
+
+/// Pausing scheduling leaves an active check to finish and preserves all files.
+pub fn pause_subscription_downloads(_req: Request, ctx: Context) -> Response {
+  case set_automatic_downloads(ctx, False) {
+    Error(message) ->
+      setup_error(
+        ctx,
+        503,
+        "Automatic checks could not be paused",
+        message,
+        None,
+      )
+    Ok(_) -> redirect("/subscriptions?notice=downloads-paused")
   }
 }
 
@@ -1064,7 +1570,10 @@ pub fn update_subscription_config(req: Request, ctx: Context) -> Response {
           }
 
           io.println("Subscription config updated")
-          redirect(to: "/subscriptions")
+          redirect(to: case media_server.from_env() {
+            Ok(media_server.Jellyfin) -> "/subscriptions?notice=settings-saved"
+            _ -> "/subscriptions"
+          })
         }
         Error(err) -> {
           io.println(
@@ -1162,6 +1671,60 @@ fn trim_trailing_slash(path: String) -> String {
 
 /// Trigger a manual subscription poll
 pub fn poll_subscriptions(_req: Request, ctx: Context) -> Response {
+  case media_server.from_env() {
+    Ok(media_server.Jellyfin) -> poll_jellyfin_subscriptions(ctx)
+    _ -> poll_legacy_subscriptions(ctx)
+  }
+}
+
+fn poll_jellyfin_subscriptions(ctx: Context) -> Response {
+  case subscription_repo.get_config(ctx.db) {
+    Ok(config) if !config.enabled ->
+      setup_error(
+        ctx,
+        400,
+        "Automatic downloads are paused",
+        "Use Start automatic downloads to enable your saved schedule and check your channels.",
+        None,
+      )
+    Error(_) ->
+      setup_error(
+        ctx,
+        503,
+        "The download schedule could not be read",
+        "Try again in a moment. Your saved channels have not changed.",
+        None,
+      )
+    Ok(_) ->
+      case ctx.subscription_manager {
+        Some(manager) ->
+          case process.subject_owner(manager) {
+            Ok(_) -> {
+              process.send(manager, subscription_manager.Poll)
+              redirect("/subscriptions?notice=check-requested")
+            }
+            Error(_) ->
+              setup_error(
+                ctx,
+                503,
+                "The downloader is not running",
+                "Restart Video Puller, then try again.",
+                None,
+              )
+          }
+        None ->
+          setup_error(
+            ctx,
+            503,
+            "The downloader is not running",
+            "Restart Video Puller, then try again.",
+            None,
+          )
+      }
+  }
+}
+
+fn poll_legacy_subscriptions(ctx: Context) -> Response {
   case ctx.subscription_manager {
     Some(manager) -> {
       process.send(manager, subscription_manager.Poll)

@@ -129,6 +129,9 @@ try {
     [IO.Directory]::CreateDirectory($toolsPath) | Out-Null
     Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:exe', '/platform:anycpu',
         ('/out:' + (Join-Path $toolsPath 'vp-process.exe')), (Join-Path $repo 'priv\windows\ProcessHost.cs'))
+    Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:winexe', '/platform:anycpu',
+        '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Web.Extensions.dll',
+        ('/out:' + (Join-Path $toolsPath 'vp-desktop.exe')), (Join-Path $repo 'priv\windows\Desktop.cs'))
     $platformDir = Join-Path $packagePath 'shipment\video_puller\priv\windows'
     [IO.Directory]::CreateDirectory($platformDir) | Out-Null
     Invoke-VpChecked $csc @('/nologo', '/optimize+', '/target:exe', '/platform:anycpu',
@@ -165,7 +168,7 @@ try {
     Get-ChildItem -LiteralPath $ffmpeg[0].Directory.Parent.FullName -Force |
         Where-Object { $_.Name -ne 'bin' } | Copy-Item -Destination $notices -Recurse
     Write-BuildPhase 'Copying launchers, documentation, and notices'
-    foreach ($file in @('common.ps1','run.ps1','shipment-host.ps1','stop.ps1','install.ps1','uninstall.ps1','VideoPuller.ps1','channels.txt','dependencies.lock.json')) {
+    foreach ($file in @('common.ps1','run.ps1','shipment-host.ps1','stop.ps1','install.ps1','uninstall.ps1','setup-action.ps1','VideoPuller.ps1','channels.txt','dependencies.lock.json')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $packagePath
     }
     Copy-Item -LiteralPath (Join-Path $repo 'docs\WINDOWS.md') -Destination (Join-Path $packagePath 'WINDOWS.md')

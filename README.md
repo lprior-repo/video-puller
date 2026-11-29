@@ -6,37 +6,38 @@ durable download history and media-server integration.
 
 ## Windows and Jellyfin
 
-The `windows-jellyfin` branch adds a native **Windows x64** package for a personal
-Jellyfin server. Start with the [Windows installation and Jellyfin walkthrough](docs/WINDOWS.md).
-The package includes Erlang, ytdl-sub, yt-dlp, FFmpeg and Deno; users do not need
-Docker, WSL, Python or a development toolchain. Jellyfin is installed separately.
+Download **VideoPuller-Setup.exe** from the newest
+[Windows preview release](https://github.com/lprior-repo/video-puller/releases).
+Run it, choose your video folder, and finish setup. The installer includes the
+application and its download tools, and can run the bundled official Jellyfin
+installer. It preserves an existing registered Jellyfin installation.
 
-The downloader administration UI listens on `127.0.0.1:8080`. Jellyfin serves the
-downloaded library to your TVs and other devices. The installer starts with an
-empty channel list and keeps private state separate from media. Starting at
-Windows sign-in is optional. API-backed watched-video deletion requires an
-explicit opt-in.
+Open **Video Puller** from the Start menu. The small control window opens your
+dashboard, Jellyfin, and an editable copy of your subscriptions text file.
+The dashboard uses the existing subscription engine and saved channel list:
+add a channel, import a `.txt` file, or download your current list. Simple file
+imports add channels without removing existing subscriptions.
 
-The **Windows package** GitHub Actions workflow builds and tests the actual
-Windows runtime, SQLite NIF, process cleanup, installation and restart behavior.
-Download its package artifact only from a successful run for the commit you
-intend to install. Linux checks alone do not validate a Windows package.
+**[Windows setup and Jellyfin walkthrough →](docs/WINDOWS.md)**
 
-Existing Plex configurations remain the default for source installations;
-the Windows launcher selects Jellyfin. The full existing source and commit
-history are retained.
+The package targets Windows 11 x64 and needs no Docker, WSL, Python, Gleam or
+Erlang installation. The downloader UI stays on `127.0.0.1`; Jellyfin provides
+playback on your other devices. Startup at Windows sign-in is optional. New
+installs begin with an empty channel list, and watched-video deletion is off.
 
-[![Package Version](https://img.shields.io/hexpm/v/video_puller)](https://hex.pm/packages/video_puller)
-[![Hex Docs](https://img.shields.io/badge/hex-docs-ffaff3)](https://hexdocs.pm/video_puller/)
+The Windows workflow builds the real installer and tests the installed runtime,
+SQLite, process cleanup, upgrades, restart and state-preserving uninstall before
+publishing a preview release. The source lives on the `windows-jellyfin` branch;
+existing Plex configurations remain the default for source installations.
 
 ## Features
 
-- 🎯 Idiomatic Gleam project structure
-- 🔧 Task runner with `just`
-- 🤖 Claude Code integration with custom slash commands
-- 📬 MCP (Model Context Protocol) server support
-- ✅ CI/CD ready with GitHub Actions
-- 📝 Comprehensive documentation
+- YouTube channel subscriptions and individual downloads.
+- Persistent download history and retry scheduling.
+- Jellyfin library metadata, with existing Plex support retained.
+- Browser controls for channels, subscriptions files, progress and settings.
+- Native Windows setup, a small desktop/tray app, and optional sign-in startup.
+- Separate media and private application state, with consistent state snapshots.
 
 ## Setup and Run
 

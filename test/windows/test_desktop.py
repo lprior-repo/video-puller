@@ -1,0 +1,250 @@
+"""Real Windows desktop acceptance: UI controls, ownership and crash cleanup.
+
+Uses a private installation of VIDEO_PULLER_WINDOWS_PACKAGE. It never enables
+automatic downloads, contacts YouTube or edits the user's shortcuts/settings.
+VIDEO_PULLER_DESKTOP_CAPTURE_DIR retains the real control-window screenshots.
+"""
+
+import ctypes
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+import window_ui
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("VIDEO_PULLER_WINDOWS_PACKAGE"),
+                     "requires the real Windows desktop package")
+class WindowsDesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.package = Path(os.environ["VIDEO_PULLER_WINDOWS_PACKAGE"]).resolve()
+        cls.temporary = tempfile.TemporaryDirectory(prefix="VP desktop Qu\u00e9bec ")
+        cls.base = Path(cls.temporary.name)
+        cls.install = cls.base / "User Name" / "VideoPuller"
+        cls.state = cls.install / "state"
+        cls.media = cls.base / "Video library Qu\u00e9bec"
+        cls.shell = str(Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        cls.executable = cls.install / "VideoPuller.exe"
+        cls.capture_root = Path(os.environ.get("VIDEO_PULLER_DESKTOP_CAPTURE_DIR", str(cls.base / "captures")))
+        cls.capture_root.mkdir(parents=True, exist_ok=True)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            cls.port = listener.getsockname()[1]
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        cls.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        cls.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        cls.kernel.OpenProcess.restype = wintypes.HANDLE
+        cls.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        cls.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        cls.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        cls.kernel.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        cls.kernel.GetShortPathNameW.restype = wintypes.DWORD
+        result = subprocess.run([cls.shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                 "-File", str(cls.package / "install.ps1"), "-InstallRoot", str(cls.install),
+                                 "-MediaDirectory", str(cls.media), "-Port", str(cls.port), "-MinFreeGB", "1"],
+                                capture_output=True, text=True, timeout=180)
+        if result.returncode:
+            cls.temporary.cleanup()
+            raise RuntimeError(result.stdout + result.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            if cls.executable.exists():
+                subprocess.run([str(cls.executable), "--quit"], check=True, timeout=55)
+        finally:
+            cls.temporary.cleanup()
+
+    def setUp(self):
+        self.process = None
+        self.handles = []
+        self.capture = self.capture_root / self._testMethodName
+        self.capture.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        try:
+            if self.process is not None and self.process.poll() is None:
+                try:
+                    self.quit(check=False)
+                finally:
+                    if self.process.poll() is None:
+                        self.process.kill()
+                        self.process.wait(timeout=10)
+            self.assert_handles_stopped()
+        finally:
+            for handle in self.handles:
+                self.kernel.CloseHandle(handle)
+            log = self.state / "logs/desktop.log"
+            if log.exists():
+                shutil.copyfile(log, self.capture / "desktop.log")
+            desired = self.state / "ytdl-sub/desired-channels.txt"
+            if desired.exists():
+                desired.unlink()
+
+    def health(self):
+        try:
+            with self.http.open(self.url + "/health", timeout=2) as response:
+                return json.load(response)
+        except (OSError, ValueError, urllib.error.URLError):
+            return None
+
+    def diagnostics(self):
+        log = self.state / "logs/desktop.log"
+        return log.read_text(encoding="utf-8", errors="replace")[-16000:] if log.exists() else "No desktop log was written."
+
+    def wait_for(self, predicate, description, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.1)
+        self.fail(description + "\n" + self.diagnostics())
+
+    def launch(self, suffix=""):
+        if suffix:
+            self.capture = self.capture / suffix
+            self.capture.mkdir(parents=True, exist_ok=True)
+        self.process = subprocess.Popen([str(self.executable), "--background", "--capture-ui", str(self.capture)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def wait_ready(self):
+        def ready():
+            self.assertIsNone(self.process.poll(), self.diagnostics())
+            self.assertFalse((self.capture / "error.png").exists(), self.diagnostics())
+            state = self.health()
+            return (self.capture / "ready.png").exists() and state and state.get("status") == "ok"
+
+        self.wait_for(ready, "Desktop did not report a healthy owned server", timeout=100)
+        self.assertFalse(self.health()["auto_download_enabled"])
+        return window_ui.wait_window({self.process.pid}, lambda item: item.title == "Video Puller")
+
+    def capture_descendants(self):
+        handles = []
+        for pid in window_ui.descendants({self.process.pid}) - {self.process.pid}:
+            handle = self.kernel.OpenProcess(0x100000, False, pid)
+            if handle and self.kernel.WaitForSingleObject(handle, 0) == 258:
+                handles.append(handle)
+                self.handles.append(handle)
+            elif handle:
+                self.kernel.CloseHandle(handle)
+        self.assertGreaterEqual(len(handles), 4, "Expected the contained helper, PowerShell and Erlang tree")
+        return handles
+
+    def assert_handles_stopped(self, handles=None):
+        deadline = time.monotonic() + 15
+        for handle in self.handles if handles is None else handles:
+            remaining = max(0, int((deadline - time.monotonic()) * 1000))
+            self.assertEqual(self.kernel.WaitForSingleObject(handle, remaining), 0,
+                             "A process from this desktop's contained tree survived")
+
+    def quit(self, check=True):
+        result = subprocess.run([str(self.executable), "--quit"], capture_output=True, timeout=55)
+        if check:
+            self.assertEqual(result.returncode, 0, self.diagnostics())
+        if self.process is not None:
+            self.process.wait(timeout=10)
+        return result
+
+    def test_background_single_instance_actual_controls_and_quit(self):
+        self.launch()
+        panel = self.wait_ready()
+        handles = self.capture_descendants()
+        # Resolve the installation through an alternate 8.3 spelling when the
+        # volume supports it; both spellings must share the same desktop mutex.
+        short_path = ctypes.create_unicode_buffer(32768)
+        self.assertGreater(self.kernel.GetShortPathNameW(str(self.install), short_path, len(short_path)), 0)
+        duplicate = subprocess.run([str(self.executable), "--background", "--install-root", short_path.value], timeout=10)
+        self.assertEqual(duplicate.returncode, 0)
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(len(list((self.state / "run/desktop").glob("*.winjob"))), 1)
+        self.assertEqual(len(list((self.state / "run/server").glob("*.winjob"))), 1)
+
+        window_ui.click_button(panel, "Stop")
+        self.wait_for(lambda: (self.capture / "stopped.png").exists() and self.health() is None,
+                      "The Stop button did not stop the server", timeout=45)
+        self.assert_handles_stopped(handles)
+        self.assertIsNone(self.process.poll(), "Stop must keep the desktop available for restart")
+        (self.capture / "ready.png").unlink()
+        window_ui.click_button(panel, "Start")
+        self.wait_ready()
+        self.capture_descendants()
+
+        # The native action exports the existing desired list; it never offers
+        # an unrelated blank source-of-truth file or edits the reconciler input.
+        desired = self.state / "ytdl-sub/desired-channels.txt"
+        saved = "Saved channel = https://www.youtube.com/@saved-channel\n"
+        desired.write_text(saved, encoding="utf-8")
+        window_ui.click_button(panel, "Subscriptions file…")
+        dialog = window_ui.wait_window({self.process.pid}, lambda item: item.title == "Save your subscriptions file")
+        window_ui.capture_window(dialog, self.capture / "subscriptions-save-dialog.png")
+        with self.http.open(self.url + "/subscriptions/export.txt", timeout=5) as response:
+            self.assertIn(saved.strip(), response.read().decode("utf-8"))
+        window_ui.close_window(dialog)
+        self.wait_for(lambda: any(item.title == "Stop" and item.enabled for item in window_ui.children(panel)),
+                      "Cancelling the file dialog did not return to the ready window")
+        self.assertEqual(desired.read_text(encoding="utf-8"), saved)
+        self.quit()
+        self.assert_handles_stopped()
+        self.assertIsNone(self.health())
+
+    def test_desktop_crash_contains_all_descendants_and_can_restart(self):
+        self.launch()
+        self.wait_ready()
+        handles = self.capture_descendants()
+        self.process.kill()
+        self.process.wait(timeout=10)
+        self.assert_handles_stopped(handles)
+        self.wait_for(lambda: self.health() is None, "Server survived a forced desktop crash")
+        # Restart also exercises recovery of the old desktop helper's journal.
+        self.launch("restarted")
+        self.wait_ready()
+        self.capture_descendants()
+        self.quit()
+        self.assert_handles_stopped()
+
+    def test_foreign_health_endpoint_is_rejected_and_never_stopped(self):
+        class ForeignApp(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = b'{"status":"ok","database":"connected"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_):
+                pass
+
+        foreign = ThreadingHTTPServer(("127.0.0.1", self.port), ForeignApp)
+        thread = threading.Thread(target=foreign.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.launch()
+            self.wait_for(lambda: (self.capture / "error.png").exists(),
+                          "A foreign app was accepted as this installation")
+            self.assertFalse((self.capture / "ready.png").exists())
+            self.assertIn("Another app is using", self.diagnostics())
+            self.assertEqual(list((self.state / "run/server").glob("*.winjob")), [])
+            self.quit()
+            self.assertEqual(self.health(), {"status": "ok", "database": "connected"})
+        finally:
+            foreign.shutdown()
+            foreign.server_close()
+            thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

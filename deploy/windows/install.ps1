@@ -6,6 +6,7 @@ param(
     [ValidateRange(1024,65535)][int]$Port = 8080,
     [ValidateRange(1,1048576)][int]$MinFreeGB = 5,
     [switch]$StartAtLogin,
+    [ValidateSet('preserve','enabled','disabled')][string]$LoginStartup = 'preserve',
     [switch]$InstallVCRuntime
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -101,29 +102,37 @@ try {
         Copy-Item -LiteralPath (Join-Path $releasePath 'channels.txt') -Destination $channels
     }
     Copy-Item -LiteralPath (Join-Path $releasePath 'VideoPuller.ps1') -Destination (Join-Path $InstallRoot 'VideoPuller.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $releasePath 'tools\vp-desktop.exe') -Destination (Join-Path $InstallRoot 'VideoPuller.exe') -Force
     Write-VpJson $recordPath ([ordered]@{
         schema_version = 1; release_id = $package.release_id; source_commit = $package.source_commit
         config_path = $configPath; installed_utc = [DateTime]::UtcNow.ToString('o')
     })
-    if ($StartAtLogin) {
+    if ($StartAtLogin -or $LoginStartup -eq 'enabled') {
         $startup = [Environment]::GetFolderPath('Startup')
         $shortcutPath = Join-Path $startup 'Video Puller.lnk'
         if (Test-Path -LiteralPath $shortcutPath) {
             $previous = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
-            if ($previous.Arguments.IndexOf((Join-Path $InstallRoot 'VideoPuller.ps1'), [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            if (-not (Test-VpOwnedShortcut $previous $InstallRoot)) {
                 throw 'A different Video Puller startup shortcut already exists. Installation is complete; startup was not replaced.'
             }
         }
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
-        $shortcut.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $shortcut.Arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $InstallRoot 'VideoPuller.ps1') + '"'
+        $shortcut.TargetPath = Join-Path $InstallRoot 'VideoPuller.exe'
+        $shortcut.Arguments = '--background'
+        $shortcut.IconLocation = (Join-Path $InstallRoot 'VideoPuller.exe') + ',0'
         $shortcut.WorkingDirectory = $InstallRoot
         $shortcut.WindowStyle = 7
         $shortcut.Description = 'Video Puller: local YouTube downloads for Jellyfin'
         $shortcut.Save()
+    } elseif ($LoginStartup -eq 'disabled') {
+        $shortcutPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'Video Puller.lnk'
+        if (Test-Path -LiteralPath $shortcutPath) {
+            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+            if (Test-VpOwnedShortcut $shortcut $InstallRoot) { Remove-Item -LiteralPath $shortcutPath -Force }
+        }
     }
     Write-Host "Installed $($package.release_id)"
-    Write-Host "Start: & `"$(Join-Path $InstallRoot 'VideoPuller.ps1')`""
+    Write-Host "Open: $(Join-Path $InstallRoot 'VideoPuller.exe')"
     Write-Host "Settings: $configPath"
     Write-Host "Channels: $channels"
     Write-Host "Jellyfin Shows library: $(Join-Path $MediaDirectory 'library')"
