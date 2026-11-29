@@ -54,8 +54,6 @@ internal static class NativeProbe
 
     public static int Main(string[] args)
     {
-        Console.InputEncoding = new UTF8Encoding(false);
-        Console.OutputEncoding = new UTF8Encoding(false);
         if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VP_ACCEPTANCE_FIXTURE_MODULE")))
             return GleamFixtureHost.Run(args);
         SetProcessDPIAware();
@@ -66,16 +64,19 @@ internal static class NativeProbe
         }
         try
         {
-            string line;
-            while ((line = Console.ReadLine()) != null)
+            using (var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false)))
+            using (var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true })
             {
-                try
+                string line;
+                while ((line = input.ReadLine()) != null)
                 {
-                    var request = Json.Deserialize<Dictionary<string, object>>(line);
-                    Console.WriteLine(Json.Serialize(new { ok = true, value = Dispatch(request) }));
+                    try
+                    {
+                        var request = Json.Deserialize<Dictionary<string, object>>(line);
+                        output.WriteLine(Json.Serialize(new { ok = true, value = Dispatch(request) }));
+                    }
+                    catch (Exception error) { output.WriteLine(Json.Serialize(new { ok = false, error = error.Message })); }
                 }
-                catch (Exception error) { Console.WriteLine(Json.Serialize(new { ok = false, error = error.Message })); }
-                Console.Out.Flush();
             }
             return 0;
         }

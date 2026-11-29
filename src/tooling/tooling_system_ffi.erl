@@ -100,7 +100,12 @@ xml_node(#xmlText{value = Value}) -> {text, bin(Value)}.
 monotonic_ms() -> erlang:monotonic_time(millisecond).
 sleep(Milliseconds) -> timer:sleep(Milliseconds), nil.
 utc_timestamp() -> bin(calendar:system_time_to_rfc3339(erlang:system_time(microsecond), [{unit,microsecond}, {offset,"Z"}])).
-protect(Action, Cleanup) -> try Action() after Cleanup() end.
+protect(Action, Cleanup) ->
+    Outcome = try {ok, Action()} catch Class:Reason:Stack -> {raised, Class, Reason, Stack} end,
+    case Outcome of
+        {ok, Value} -> Cleanup(), Value;
+        {raised, C, R, S} -> catch Cleanup(), erlang:raise(C, R, S)
+    end.
 attempt(Action) -> try Action(), {ok, nil} catch Class:Reason:Stack ->
     {error, bin(io_lib:format("~tp: ~tp~n~tp", [Class, Reason, lists:sublist(Stack, 8)]))} end.
 pid() -> list_to_integer(os:getpid()).
