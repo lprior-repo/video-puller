@@ -490,9 +490,9 @@ or rate-limit failure stops pending channel requests and skips backfill, allowin
 the scheduler to refresh the session and retry with backoff.
 
 Set `SUBSCRIPTION_COMPLETE_WINDOW=true` with a positive `SUBSCRIPTION_DAYS` to
-keep watched episodes for the rolling window and run the backfill on every
-poll. The backfill retries recent YouTube IDs whose managed media disappeared
-after a completed download, using the dated per-show archive. The permanent
+keep watched episodes for the rolling window and scan it in a single pass
+using the full poll budget. This pass retries recent YouTube IDs whose managed
+media disappeared after a completed download, using the dated per-show archive. The permanent
 download history stays intact. Existing and retired media, unknown dates, and
 paths that cannot be verified safely remain deduplicated. Age retention and
 the configured free-space reserve still apply.

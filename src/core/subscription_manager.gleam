@@ -539,9 +539,38 @@ fn run_pull_worker(db: Db) -> Result(ytdl_sub.PullSummary, String) {
         ytdl_sub.write_subscriptions_with_budget(layout, channels, remaining)
         |> result.map_error(fn(err) { "subscriptions: " <> err }),
       )
-      run_poll_phases(layout, deadline, db)
+      case subscription_window.enabled(layout.download_days) {
+        True -> run_complete_window(layout, deadline, db)
+        False -> run_poll_phases(layout, deadline, db)
+      }
     }
   }
+}
+
+// A complete-window poll already covers recent uploads. Give the full
+// traversal the entire deadline without enumerating every channel twice.
+fn run_complete_window(
+  layout: ytdl_sub.Layout,
+  deadline: Int,
+  db: Db,
+) -> Result(ytdl_sub.PullSummary, String) {
+  use remaining <- result.try(remaining_poll_time(deadline))
+  io.println(
+    "Poll complete "
+    <> int.to_string(layout.download_days)
+    <> "-day window: up to "
+    <> int.to_string(remaining / 60_000)
+    <> " min",
+  )
+  let outcome =
+    ytdl_sub.run_pull_with_progress(
+      layout,
+      layout.subscriptions_file,
+      remaining,
+      fn(_) { update_library_progress(db, layout.library_dir) },
+    )
+  log_pass("complete window", outcome)
+  label_pass("complete window", outcome)
 }
 
 /// Run one poll in two passes over the same channel list
@@ -558,8 +587,7 @@ fn run_poll_phases(
   db: Db,
 ) -> Result(ytdl_sub.PullSummary, String) {
   use remaining <- result.try(remaining_poll_time(deadline))
-  let backfill_enabled =
-    subscription_window.enabled(layout.download_days) || backfill_enabled()
+  let backfill_enabled = backfill_enabled()
   let #(recent_ms, _) =
     phase_timeouts(remaining, recent_phase_ms(), backfill_enabled)
 

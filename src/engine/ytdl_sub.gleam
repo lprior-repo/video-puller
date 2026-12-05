@@ -1142,7 +1142,7 @@ pub fn run_pull_with_progress(
   timeout_ms: Int,
   finished: fn(Result(PullSummary, String)) -> Nil,
 ) -> Result(PullSummary, String) {
-  let phase = phase_name(subscriptions_file)
+  let phase = phase_name(layout, subscriptions_file)
   let workers = layout.workers
   case simplifile.read(subscriptions_file <> ".jobs") {
     Ok(manifest) -> {
@@ -1310,10 +1310,7 @@ fn run_single(
     channel,
     phase_total,
   )
-  let archive_ready = case
-    string.is_empty(snapshot_path),
-    phase == "backfill" && subscription_window.enabled(layout.download_days)
-  {
+  let archive_ready = case string.is_empty(snapshot_path), phase == "window" {
     True, _ -> Ok(Nil)
     False, True ->
       download_history.write_window_snapshot(
@@ -1404,10 +1401,14 @@ fn run_engine(
   outcome
 }
 
-fn phase_name(subscriptions_file: String) -> String {
-  case string.contains(subscriptions_file, "recent") {
-    True -> "recent"
-    False -> "backfill"
+fn phase_name(layout: Layout, subscriptions_file: String) -> String {
+  case
+    subscriptions_file == layout.recent_subscriptions_file,
+    subscription_window.enabled(layout.download_days)
+  {
+    True, _ -> "recent"
+    False, True -> "window"
+    False, False -> "backfill"
   }
 }
 
