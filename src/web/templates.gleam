@@ -1464,11 +1464,6 @@ pub fn subscriptions_page(
           <> ytdlp_version,
         ),
       ]),
-      p([], [
-        text(
-          "Watched-video cleanup runs from the configured Plex library during reconciliation. Deleted YouTube IDs are kept in the durable archive so those videos are not downloaded again.",
-        ),
-      ]),
     ]),
     script([], subscription_live_refresh_script()),
   ])
@@ -1926,7 +1921,7 @@ fn subscription_settings_form(
             ]),
             div([class("setting-description")], [
               text(
-                "Limits both poll passes to uploads this recent. Set to 0 for unlimited history.",
+                "Filters subscriptions by upload date. Set to 0 for unlimited history.",
               ),
             ]),
           ]),

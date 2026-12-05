@@ -209,7 +209,7 @@ pub fn live_fragment_is_compact_and_feed_loads_separately_test() {
   feed |> string.contains("data-completed-count=\"1\"") |> should.be_true()
 }
 
-pub fn subscriptions_page_includes_watched_cleanup_note_and_download_nav_test() {
+pub fn subscriptions_page_includes_upload_window_and_download_nav_test() {
   let status =
     SubscriptionStatus(
       enabled: False,
@@ -232,10 +232,9 @@ pub fn subscriptions_page_includes_watched_cleanup_note_and_download_nav_test() 
     |> to_document_string
   let nav = templates.layout("Download", html.div([], []))
 
+  page |> string.contains("30 day upload window") |> should.be_true()
   page
-  |> string.contains(
-    "Watched-video cleanup runs from the configured Plex library",
-  )
+  |> string.contains("Filters subscriptions by upload date.")
   |> should.be_true()
   page |> string.contains("href=\"#subscription-settings\"") |> should.be_true()
   page |> string.contains("id=\"subscription-settings\"") |> should.be_true()
