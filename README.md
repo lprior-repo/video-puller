@@ -241,9 +241,20 @@ gleam run -m storage_relocation_cli -- '/old/YouTube' '/new/YouTube'
 It updates paths only in the copied database, preserves completed-video IDs and
 scheduler settings, and invalidates generated downloader configs for regeneration.
 Rerunning it is safe. It refuses overlapping roots, symlinked roots or databases,
-and databases that identify the same physical file. Update the service's volume
-UUID and data/output/temp paths and the dedicated Plex library location before
-restarting. Keep the source until file checksums and playback are verified.
+and databases that identify the same physical file. Update the dedicated Plex
+library to the new `library` directory. On macOS, update the existing
+LaunchAgent and start it from the verified copy with:
+
+```sh
+python3 deploy/macos/relocate_launchagent.py \
+  --volume '/Volumes/Larger Drive' --data-dir '/Volumes/Larger Drive/YouTube' \
+  --backup '/Volumes/Larger Drive/local.video-puller.before-move.plist'
+```
+
+The backup path must be a new file. The command reads the mounted volume UUID,
+updates storage paths, and restores the prior plist if startup fails. It keeps
+the existing free-space reserve unless you pass `--reserve-gib`. Keep the
+source until file checksums and playback are verified.
 
 The LaunchAgent starts the Gleam shipment directly; no Python coordinator is
 needed (`ytdl-sub` itself retains its normal Python runtime).
