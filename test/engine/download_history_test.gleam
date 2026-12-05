@@ -71,3 +71,99 @@ pub fn invalid_ids_are_rejected_test() {
   let _ = simplifile.delete_all([root])
   download_history.remember(root, "not-a-video-id") |> should.be_error
 }
+
+pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
+  let root = "/tmp/test_download_history_window"
+  let _ = simplifile.delete_all([root])
+  let live = root <> "/library/Active Show"
+  let retired = root <> "/retired-library/Retired Show"
+  let season = "/Season 2026"
+  simplifile.create_directory_all(live <> season) |> should.be_ok
+  simplifile.create_directory_all(retired <> season) |> should.be_ok
+  let present = "present0001"
+  let recoverable = "missing0001"
+  let old = "expired0001"
+  let future = "future00001"
+  let retired_id = "retired0001"
+  let duplicate = "dupline0001"
+  let unsafe = "outside0001"
+  let symlink = "symlink0001"
+  let legacy = "legacy00001"
+  let known_only = "ledger00001"
+  let cut = 1_767_225_600
+  let bounds = #(cut, cut + 30 * 86_400)
+  let file = fn(name) { "Season 2026/" <> name <> ".mp4" }
+  let date = "2026-01-01"
+
+  write_map(live, [
+    episode_mapping(present, date, file("present")),
+    episode_mapping(recoverable, date, file("missing")),
+    episode_mapping(old, "2025-12-31", file("old")),
+    episode_mapping(future, "2026-02-01", file("future")),
+    episode_mapping(duplicate, date, file("missing duplicate")),
+    episode_mapping(unsafe, date, "../outside.mp4"),
+    episode_mapping(symlink, date, file("symlink")),
+    "\"" <> legacy <> "\":{\"extractor\":\"youtube\"}",
+  ])
+  write_map(retired, [
+    episode_mapping(retired_id, date, file("retired missing")),
+    episode_mapping(duplicate, date, file("in retired")),
+  ])
+  simplifile.write(live <> "/" <> file("present"), "complete") |> should.be_ok
+  simplifile.write(retired <> "/" <> file("in retired"), "complete")
+  |> should.be_ok
+  simplifile.create_symlink("missing-target", live <> "/" <> file("symlink"))
+  |> should.be_ok
+  download_history.remember(root, known_only) |> should.be_ok
+
+  let snapshot = root <> "/window.txt"
+  download_history.write_window_snapshot(root, snapshot, bounds) |> should.be_ok
+  let written = simplifile.read(snapshot) |> should.be_ok
+  string.contains(written, "youtube " <> recoverable <> "\n") |> should.be_false
+  download_history.known_ids(root)
+  |> should.be_ok
+  |> list.contains(recoverable)
+  |> should.be_true
+  list.each(
+    [
+      present,
+      old,
+      future,
+      retired_id,
+      duplicate,
+      unsafe,
+      symlink,
+      legacy,
+      known_only,
+    ],
+    fn(id) {
+      string.contains(written, "youtube " <> id <> "\n") |> should.be_true
+    },
+  )
+
+  simplifile.write(live <> "/" <> file("missing"), "recovered") |> should.be_ok
+  download_history.write_window_snapshot(root, snapshot, bounds) |> should.be_ok
+  simplifile.read(snapshot)
+  |> should.be_ok
+  |> string.contains("youtube " <> recoverable <> "\n")
+  |> should.be_true
+}
+
+fn write_map(show: String, entries: List(String)) -> Nil {
+  simplifile.write(
+    show <> "/.ytdl-sub-Show-download-archive.json",
+    "{" <> string.join(entries, ",") <> "}",
+  )
+  |> should.be_ok
+  Nil
+}
+
+fn episode_mapping(id: String, date: String, path: String) -> String {
+  "\""
+  <> id
+  <> "\":{\"extractor\":\"youtube\",\"upload_date\":\""
+  <> date
+  <> "\",\"file_names\":[\""
+  <> path
+  <> "\"]}"
+}

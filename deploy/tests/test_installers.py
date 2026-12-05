@@ -134,7 +134,7 @@ class InstallerTests(unittest.TestCase):
         self.plist = self.plists / "local.video-puller.plist"
         self.log = self.root / "commands.jsonl"
         self.env = os.environ.copy()
-        for key in ("YOUTUBE_COOKIE_FILE", "YOUTUBE_SESSION_BROWSER", "YOUTUBE_SESSION_PYTHON", "YOUTUBE_SESSION_HELPER", "SUBSCRIPTION_BACKFILL"):
+        for key in ("YOUTUBE_COOKIE_FILE", "YOUTUBE_SESSION_BROWSER", "YOUTUBE_SESSION_PYTHON", "YOUTUBE_SESSION_HELPER", "SUBSCRIPTION_BACKFILL", "SUBSCRIPTION_COMPLETE_WINDOW"):
             self.env.pop(key, None)
         self.env.pop("SUBSCRIPTION_WORKERS", None)
         for key in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"):
@@ -226,7 +226,8 @@ class InstallerTests(unittest.TestCase):
         self.plists.mkdir()
         settings = {"YOUTUBE_COOKIE_FILE": str(self.root / "private/youtube.cookies.txt"),
                     "YOUTUBE_SESSION_BROWSER": "chrome", "YOUTUBE_SESSION_PYTHON": str(self.root / "python & <runtime>"),
-                    "YOUTUBE_SESSION_HELPER": str(self.root / "session helper.py"), "SUBSCRIPTION_BACKFILL": "false"}
+                    "YOUTUBE_SESSION_HELPER": str(self.root / "session helper.py"), "SUBSCRIPTION_BACKFILL": "false",
+                    "SUBSCRIPTION_COMPLETE_WINDOW": "true"}
         previous = {"EnvironmentVariables": settings}
         self.plist.write_bytes(plistlib.dumps(previous))
         result = self.run_macos()

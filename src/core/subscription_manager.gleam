@@ -11,6 +11,7 @@ import domain/subscription_types.{
 import engine/channel_import
 import engine/recovery_store
 import engine/subscription_recovery
+import engine/subscription_window
 import engine/takeout
 import engine/youtube_session
 import engine/ytdl_sub
@@ -557,7 +558,8 @@ fn run_poll_phases(
   db: Db,
 ) -> Result(ytdl_sub.PullSummary, String) {
   use remaining <- result.try(remaining_poll_time(deadline))
-  let backfill_enabled = backfill_enabled()
+  let backfill_enabled =
+    subscription_window.enabled(layout.download_days) || backfill_enabled()
   let #(recent_ms, _) =
     phase_timeouts(remaining, recent_phase_ms(), backfill_enabled)
 

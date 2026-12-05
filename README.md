@@ -115,8 +115,8 @@ manifest or unreadable history stops work instead of bypassing deduplication.
 
 At startup and before each six-hour poll, Plex episodes with a positive
 `viewCount` are removed from the managed library with their episode sidecars.
-Completion history is synced before unlinking, so cleanup cannot cause a later
-redownload. Partially watched videos and active/paused playback sessions remain. Missing or unreachable Plex causes
+Completion history is synced before unlinking. The default download policy
+keeps those IDs in subsequent download snapshots. Partially watched videos and active/paused playback sessions remain. Missing or unreachable Plex causes
 watched cleanup to skip and retry later. Age retention also preserves explicit
 requests found in ordinary channel folders. Cleanup can run below the free-space
 reserve on the UUID-verified external drive; downloads remain blocked until
@@ -489,6 +489,14 @@ budget so a large channel list is not cut off at the backfill split. Each channe
 or rate-limit failure stops pending channel requests and skips backfill, allowing
 the scheduler to refresh the session and retry with backoff.
 
+Set `SUBSCRIPTION_COMPLETE_WINDOW=true` with a positive `SUBSCRIPTION_DAYS` to
+keep watched episodes for the rolling window and run the backfill on every
+poll. The backfill retries recent YouTube IDs whose managed media disappeared
+after a completed download, using the dated per-show archive. The permanent
+download history stays intact. Existing and retired media, unknown dates, and
+paths that cannot be verified safely remain deduplicated. Age retention and
+the configured free-space reserve still apply.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `DATA_DIR` | Root for the engine layout and the download library | `./data` | No |
@@ -503,6 +511,7 @@ the scheduler to refresh the session and retry with backoff.
 | `YOUTUBE_SESSION_HELPER` | Local export helper path | Set by macOS installer | No |
 | `CHANNEL_TIMEOUT_MINUTES` | Per-channel deadline, clamped to 1–60 minutes | `10` | No |
 | `SUBSCRIPTION_BACKFILL` | Run the historical pass after recent uploads | `true` | No |
+| `SUBSCRIPTION_COMPLETE_WINDOW` | Keep watched episodes and retry missing media within a positive upload window | `false` | No |
 | `SUBSCRIPTION_DAYS` | Upload age limit for both passes; 0 means full history | `0` (`30` in macOS installer) | No |
 | `SUBSCRIPTION_SKIP_RESTRICTED` | Skip videos marked premium-only or subscriber-only by yt-dlp; missing availability metadata passes | `true` | No |
 | `POLL_ON_START` | Start an enabled subscription poll immediately at startup | `false` (`true` in macOS installer) | No |

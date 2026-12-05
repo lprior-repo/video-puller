@@ -8,6 +8,7 @@ import core/storage_guard
 import core/watched_retention
 import engine/channel_import
 import engine/download_history
+import engine/subscription_window
 import engine/ytdl_sub
 import gleam/io
 import gleam/list
@@ -45,20 +46,9 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
         layout,
         system_time(Second),
       ))
-      case
-        watched_retention.cleanup(layout, fn(id) {
-          download_history.remember(layout.root, id)
-        })
-      {
-        Ok(watched) ->
-          case watched.deleted_ids {
-            [] -> Nil
-            ids ->
-              io.println(
-                "Watched videos removed: " <> string.inspect(list.length(ids)),
-              )
-          }
-        Error(error) -> io.println("Watched cleanup will retry: " <> error)
+      case subscription_window.enabled(layout.download_days) {
+        True -> Nil
+        False -> clean_watched(layout)
       }
       use evicted <- result.try(pressure_retention.cleanup(layout))
       case evicted {
@@ -98,6 +88,24 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
       plex.refresh_library()
       Ok(Nil)
     }
+  }
+}
+
+fn clean_watched(layout: ytdl_sub.Layout) -> Nil {
+  case
+    watched_retention.cleanup(layout, fn(id) {
+      download_history.remember(layout.root, id)
+    })
+  {
+    Ok(watched) ->
+      case watched.deleted_ids {
+        [] -> Nil
+        ids ->
+          io.println(
+            "Watched videos removed: " <> string.inspect(list.length(ids)),
+          )
+      }
+    Error(error) -> io.println("Watched cleanup will retry: " <> error)
   }
 }
 
