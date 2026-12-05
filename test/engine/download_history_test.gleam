@@ -117,7 +117,10 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
   download_history.remember(root, known_only) |> should.be_ok
 
   let snapshot = root <> "/window.txt"
+  simplifile.write(snapshot <> ".backup", "youtube " <> recoverable <> "\n")
+  |> should.be_ok
   download_history.write_window_snapshot(root, snapshot, bounds) |> should.be_ok
+  simplifile.is_file(snapshot <> ".backup") |> should.be_ok |> should.be_false
   let written = simplifile.read(snapshot) |> should.be_ok
   string.contains(written, "youtube " <> recoverable <> "\n") |> should.be_false
   download_history.known_ids(root)

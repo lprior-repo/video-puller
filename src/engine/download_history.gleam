@@ -105,10 +105,8 @@ pub fn write_snapshot(
   snapshot_path: String,
 ) -> Result(Nil, String) {
   use _ <- result.try(refresh(data_root))
-  use _ <- result.try(ensure_parent(snapshot_path))
   use entries <- result.try(read_archive_ffi(data_root))
-  simplifile.write(snapshot_path, entries)
-  |> result.map_error(fn(_) { "cannot write download archive snapshot" })
+  write_job_archive(snapshot_path, entries)
 }
 
 /// Permit recovery of known missing episodes in the rolling window. Only the
@@ -122,14 +120,21 @@ pub fn write_window_snapshot(
     data_root,
     Some(bounds),
   ))
-  use _ <- result.try(ensure_parent(snapshot_path))
   use known <- result.try(known_ids(data_root))
   let contents =
     known
     |> list.filter(fn(id) { !set.contains(recoverable, id) })
     |> list.map(fn(id) { "youtube " <> id <> "\n" })
     |> string.concat
-  simplifile.write(snapshot_path, contents)
+  write_job_archive(snapshot_path, contents)
+}
+
+fn write_job_archive(path: String, contents: String) -> Result(Nil, String) {
+  use _ <- result.try(ensure_parent(path))
+  // An interrupted ytdl-sub job may leave a private backup it would restore
+  // over the freshly generated snapshot the next time this channel runs.
+  use _ <- result.try(clear_job_backup_ffi(path <> ".backup"))
+  simplifile.write(path, contents)
   |> result.map_error(fn(_) { "cannot write download archive snapshot" })
 }
 
@@ -402,3 +407,6 @@ fn remember_many_ffi(
   data_root: String,
   ids: List(String),
 ) -> Result(Nil, String)
+
+@external(erlang, "download_history_ffi", "clear_job_backup")
+fn clear_job_backup_ffi(path: String) -> Result(Nil, String)
