@@ -65,6 +65,14 @@ pub fn start_poll_guard() -> actor.StartResult(Nil) {
   |> result.map_error(actor.InitFailed)
 }
 
+type PollRunner {
+  EnginePoll
+  ProvidedPoll(
+    run: fn() -> Result(ytdl_sub.PullSummary, String),
+    watchdog_ms: Int,
+  )
+}
+
 /// Internal state of the subscription manager
 pub opaque type SubscriptionState {
   SubscriptionState(
@@ -87,8 +95,7 @@ pub opaque type SubscriptionState {
     worker: Option(Pid),
     worker_monitor: Option(Monitor),
     poll_guard_name: Option(Name(SubscriptionMessage)),
-    run_poll: fn() -> Result(ytdl_sub.PullSummary, String),
-    watchdog_ms: Int,
+    poll_runner: PollRunner,
     reconcile_pending: Bool,
     recovery: subscription_recovery.State,
     retry_base_ms: Int,
@@ -97,16 +104,7 @@ pub opaque type SubscriptionState {
 
 /// Start the subscription manager actor
 pub fn start(db: Db) -> Result(Subject(SubscriptionMessage), actor.StartError) {
-  let interval = case subscription_repo.get_config(db) {
-    Ok(config) -> config.poll_interval_minutes
-    Error(_) -> subscription_types.default_config().poll_interval_minutes
-  }
-  start_with_runner_internal(
-    db,
-    fn() { run_pull_worker(db) },
-    effective_pull_timeout_ms(interval) + 120_000,
-    None,
-  )
+  start_with_runner_internal(db, EnginePoll, None)
 }
 
 /// Start a named manager whose subject remains valid across supervisor restarts.
@@ -116,16 +114,7 @@ pub fn start_named(
   db: Db,
   name: Name(SubscriptionMessage),
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
-  let interval = case subscription_repo.get_config(db) {
-    Ok(config) -> config.poll_interval_minutes
-    Error(_) -> subscription_types.default_config().poll_interval_minutes
-  }
-  start_named_with_runner(
-    db,
-    name,
-    fn() { run_pull_worker(db) },
-    effective_pull_timeout_ms(interval) + 120_000,
-  )
+  start_named_poll(db, name, EnginePoll)
 }
 
 /// Named variant with an injectable poll runner for deterministic lifecycle tests.
@@ -135,11 +124,19 @@ pub fn start_named_with_runner(
   run_poll: fn() -> Result(ytdl_sub.PullSummary, String),
   watchdog_ms: Int,
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
+  start_named_poll(db, name, ProvidedPoll(run_poll, watchdog_ms))
+}
+
+fn start_named_poll(
+  db: Db,
+  name: Name(SubscriptionMessage),
+  poll_runner: PollRunner,
+) -> Result(Subject(SubscriptionMessage), actor.StartError) {
   case await_previous_poll_cleanup(name) {
     False ->
       Error(actor.InitFailed("previous subscription poll cleanup timed out"))
     True -> {
-      start_with_runner_internal(db, run_poll, watchdog_ms, Some(name))
+      start_with_runner_internal(db, poll_runner, Some(name))
     }
   }
 }
@@ -154,7 +151,7 @@ pub fn start_with_runner(
   run_poll: fn() -> Result(ytdl_sub.PullSummary, String),
   watchdog_ms: Int,
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
-  start_with_runner_internal(db, run_poll, watchdog_ms, None)
+  start_with_runner_internal(db, ProvidedPoll(run_poll, watchdog_ms), None)
 }
 
 /// Explicit retry clock for deterministic actor recovery tests.
@@ -164,28 +161,25 @@ pub fn start_with_retry_runner(
   watchdog_ms: Int,
   retry_base_ms: Int,
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
-  start_with_policy(db, run_poll, watchdog_ms, None, retry_base_ms)
+  start_with_policy(
+    db,
+    ProvidedPoll(run_poll, watchdog_ms),
+    None,
+    retry_base_ms,
+  )
 }
 
 fn start_with_runner_internal(
   db: Db,
-  run_poll: fn() -> Result(ytdl_sub.PullSummary, String),
-  watchdog_ms: Int,
+  poll_runner: PollRunner,
   poll_guard_name: Option(Name(SubscriptionMessage)),
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
-  start_with_policy(
-    db,
-    run_poll,
-    watchdog_ms,
-    poll_guard_name,
-    retry_delay_ms(),
-  )
+  start_with_policy(db, poll_runner, poll_guard_name, retry_delay_ms())
 }
 
 fn start_with_policy(
   db: Db,
-  run_poll: fn() -> Result(ytdl_sub.PullSummary, String),
-  watchdog_ms: Int,
+  poll_runner: PollRunner,
   poll_guard_name: Option(Name(SubscriptionMessage)),
   retry_base_ms: Int,
 ) -> Result(Subject(SubscriptionMessage), actor.StartError) {
@@ -210,8 +204,7 @@ fn start_with_policy(
       worker: None,
       worker_monitor: None,
       poll_guard_name: poll_guard_name,
-      run_poll: run_poll,
-      watchdog_ms: int.max(watchdog_ms, 1),
+      poll_runner: poll_runner,
       reconcile_pending: False,
       recovery: recovery_store.load(),
       retry_base_ms: int.clamp(retry_base_ms, 1000, 3_600_000),
@@ -511,13 +504,13 @@ fn finish_poll(
 }
 
 /// Run one engine pull within a deadline that includes channel preparation.
-fn run_pull_worker(db: Db) -> Result(ytdl_sub.PullSummary, String) {
-  let interval = case subscription_repo.get_config(db) {
-    Ok(config) -> config.poll_interval_minutes
-    Error(_) -> subscription_types.default_config().poll_interval_minutes
-  }
-  let deadline = monotonic_milliseconds() + effective_pull_timeout_ms(interval)
-  let layout = ytdl_sub.layout_from_env()
+fn run_pull_worker(
+  db: Db,
+  layout: ytdl_sub.Layout,
+  timeout_ms: Int,
+  complete_window: Bool,
+) -> Result(ytdl_sub.PullSummary, String) {
+  let deadline = monotonic_milliseconds() + timeout_ms
 
   use _ <- result.try(youtube_session.refresh())
 
@@ -539,7 +532,7 @@ fn run_pull_worker(db: Db) -> Result(ytdl_sub.PullSummary, String) {
         ytdl_sub.write_subscriptions_with_budget(layout, channels, remaining)
         |> result.map_error(fn(err) { "subscriptions: " <> err }),
       )
-      case subscription_window.enabled(layout.download_days) {
+      case complete_window {
         True -> run_complete_window(layout, deadline, db)
         False -> run_poll_phases(layout, deadline, db)
       }
@@ -840,11 +833,45 @@ fn pull_timeout_ms() -> Int {
   minutes * 60_000
 }
 
-fn effective_pull_timeout_ms(interval_minutes: Int) -> Int {
-  int.min(
-    pull_timeout_ms(),
-    int.max(safe_minutes(interval_minutes) * 60_000 - 120_000, 1000),
-  )
+/// Set one worker deadline and a matching shutdown watchdog. Complete-window
+/// polls use the operator's total budget. The next poll waits for this one to
+/// finish even when it runs past the usual cadence.
+pub fn poll_time_budget(
+  configured_timeout_ms: Int,
+  interval_minutes: Int,
+  complete_window: Bool,
+) -> #(Int, Int) {
+  case complete_window {
+    True -> #(configured_timeout_ms, configured_timeout_ms + 120_000)
+    False -> {
+      let cadence_ms = safe_minutes(interval_minutes) * 60_000
+      let timeout_ms =
+        int.min(configured_timeout_ms, int.max(cadence_ms - 120_000, 1000))
+      #(timeout_ms, int.min(timeout_ms + 120_000, cadence_ms))
+    }
+  }
+}
+
+fn poll_execution(
+  state: SubscriptionState,
+) -> #(fn() -> Result(ytdl_sub.PullSummary, String), Int) {
+  let interval = state.config.poll_interval_minutes
+  case state.poll_runner {
+    EnginePoll -> {
+      let layout = ytdl_sub.layout_from_env()
+      let complete_window = subscription_window.enabled(layout.download_days)
+      let #(timeout_ms, watchdog_ms) =
+        poll_time_budget(pull_timeout_ms(), interval, complete_window)
+      #(
+        fn() { run_pull_worker(state.db, layout, timeout_ms, complete_window) },
+        watchdog_ms,
+      )
+    }
+    ProvidedPoll(run, watchdog_ms) -> #(
+      run,
+      int.clamp(watchdog_ms, 1, safe_minutes(interval) * 60_000),
+    )
+  }
 }
 
 /// Start one engine poll in its own process, with a watchdog
@@ -861,12 +888,13 @@ fn start_poll(
       // Unlinked on purpose: a crashed worker must not take the manager down,
       // and the watchdog recovers the polling flag either way
       let generation = state.poll_generation + 1
+      let #(run_poll, watchdog_delay) = poll_execution(state)
       let worker =
         process.spawn_unlinked(fn() {
           // Do not start external work until ownership has been acknowledged.
           case await_poll_start() {
             True -> {
-              let outcome = state.run_poll()
+              let outcome = run_poll()
               process.send(self, PollFinished(generation, outcome))
             }
             False -> Nil
@@ -885,13 +913,6 @@ fn start_poll(
         }
         Ok(_) -> {
           release_poll_worker(worker)
-          // Two engine passes share the poll budget, so the watchdog leaves room
-          // for both deadlines plus the startup and teardown of each process
-          let watchdog_delay =
-            int.min(
-              state.watchdog_ms,
-              safe_minutes(state.config.poll_interval_minutes) * 60_000,
-            )
           let watchdog =
             process.send_after(self, watchdog_delay, PollWatchdog(generation))
           actor.continue(
