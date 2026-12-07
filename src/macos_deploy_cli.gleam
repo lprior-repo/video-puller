@@ -1,5 +1,6 @@
 import deployment/checks
 import deployment/redeploy
+import engine/update_checkpoint
 import envoy
 import gleam/io
 import gleam/json
@@ -137,44 +138,93 @@ fn build_and_activate(
           use _ <- result.try(redeploy.stage_release(source, stage, revision))
           use _ <- result.try(checks.verify_storage(installation))
           use _ <- result.try(checks.verify_plex(installation))
-          use health <- result.try(checks.wait_health(installation, 45_000))
-          case wait_idle && health.downloads == "running" {
-            True ->
-              Error("Subscription poll became active; installation unchanged")
-            False -> {
-              io.println(
-                "Activating tested release; preserving every LaunchAgent setting",
-              )
-              let outcome =
-                redeploy.activate(
-                  installation,
-                  stage,
-                  revision,
-                  redeploy.effects(),
-                )
-              let record = case outcome {
-                Ok(value) ->
-                  json.object([
-                    #("result", value),
-                    #("ci_url", json.string(ci_url)),
-                  ])
-                Error(message) ->
-                  json.object([
-                    #("commit", json.string(revision)),
-                    #("deployed", json.bool(False)),
-                    #("rollback_attempted", json.bool(True)),
-                    #("error", json.string(message)),
-                  ])
-              }
-              let _ = redeploy.write_json(transaction <> "/result.json", record)
-              outcome
-            }
-          }
+          activate_when_ready(
+            installation,
+            stage,
+            revision,
+            ci_url,
+            transaction,
+            wait_idle,
+          )
         }
       }
     }
     _ -> Error("Commit or stash source changes before redeploying")
   }
+}
+
+fn activate_when_ready(
+  installation: checks.Installation,
+  stage: String,
+  revision: String,
+  ci_url: String,
+  transaction: String,
+  wait_idle: Bool,
+) -> Result(json.Json, String) {
+  use health <- result.try(checks.wait_health(installation, 45_000))
+  case checks.checkpoint_supported(installation) {
+    False ->
+      case wait_idle && health.downloads == "running" {
+        True -> Error("Subscription poll became active; installation unchanged")
+        False ->
+          activate_release(installation, stage, revision, ci_url, transaction)
+      }
+    True -> {
+      let root = checks.env(installation, "DATA_DIR", "")
+      use _ <- result.try(update_checkpoint.hold(root))
+      system.protect(
+        fn() {
+          use _ <- result.try(wait_checkpoint(
+            installation,
+            system.monotonic_ms() + 3_900_000,
+          ))
+          activate_release(installation, stage, revision, ci_url, transaction)
+        },
+        fn() { update_checkpoint.release(root) },
+      )
+    }
+  }
+}
+
+fn wait_checkpoint(
+  installation: checks.Installation,
+  deadline: Int,
+) -> Result(Nil, String) {
+  use health <- result.try(checks.wait_health(installation, 10_000))
+  case health.downloads, system.monotonic_ms() < deadline {
+    "running", True -> {
+      system.sleep(2000)
+      wait_checkpoint(installation, deadline)
+    }
+    "running", False ->
+      Error("No safe download checkpoint was reached; installation unchanged")
+    _, _ -> Ok(Nil)
+  }
+}
+
+fn activate_release(
+  installation: checks.Installation,
+  stage: String,
+  revision: String,
+  ci_url: String,
+  transaction: String,
+) -> Result(json.Json, String) {
+  io.println("Activating tested release; preserving every LaunchAgent setting")
+  let outcome =
+    redeploy.activate(installation, stage, revision, redeploy.effects())
+  let record = case outcome {
+    Ok(value) ->
+      json.object([#("result", value), #("ci_url", json.string(ci_url))])
+    Error(message) ->
+      json.object([
+        #("commit", json.string(revision)),
+        #("deployed", json.bool(False)),
+        #("rollback_attempted", json.bool(True)),
+        #("error", json.string(message)),
+      ])
+  }
+  let _ = redeploy.write_json(transaction <> "/result.json", record)
+  outcome
 }
 
 fn log_command(

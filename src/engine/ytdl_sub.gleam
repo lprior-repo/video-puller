@@ -15,6 +15,7 @@ import engine/subscription_progress
 import engine/subscription_recovery
 import engine/subscription_settings
 import engine/subscription_window
+import engine/update_checkpoint
 import engine/youtube_request_options
 import engine/youtube_session
 import envoy
@@ -1245,7 +1246,7 @@ pub fn run_pull_with_progress(
           let serial_jobs = list.filter(jobs, fn(job) { job.2 })
           let parallel_jobs = list.filter(jobs, fn(job) { !job.2 })
           let outcomes =
-            subscription_pool.run_ordered_with_stop(
+            subscription_pool.run_ordered_until(
               serial_jobs,
               parallel_jobs,
               workers,
@@ -1274,13 +1275,44 @@ pub fn run_pull_with_progress(
                   Error(message) -> [message]
                 })
               },
+              fn() { !update_checkpoint.active(layout.root) },
             )
-          subscription_progress.close_phase(
-            layout.root,
-            phase,
-            "Worker stopped before completion (subscription deadline or worker exit)",
-          )
-          case outcomes {
+          let paused = update_checkpoint.active(layout.root)
+          let yielded =
+            phase == "shorts"
+            && list.contains(
+              outcomes,
+              Error("parallel subscription deadline exceeded"),
+            )
+          case paused, yielded {
+            True, _ ->
+              subscription_progress.defer_phase(
+                layout.root,
+                phase,
+                "Paused for an app update",
+              )
+            _, True ->
+              subscription_progress.defer_phase(
+                layout.root,
+                phase,
+                "Paused for the next regular upload scan",
+              )
+            False, False ->
+              subscription_progress.close_phase(
+                layout.root,
+                phase,
+                "Worker stopped before completion (subscription deadline or worker exit)",
+              )
+          }
+          let completed =
+            list.filter(outcomes, fn(outcome) {
+              !{
+                yielded
+                && outcome == Error("parallel subscription deadline exceeded")
+              }
+            })
+          case completed {
+            [] if paused || yielded -> Ok(PullSummary(0, [], []))
             [] -> Error("No parallel subscription jobs prepared")
             [first, ..rest] -> list.fold(rest, first, merge_summaries)
           }
@@ -1492,7 +1524,9 @@ fn run_shorts_batches(
 ) -> Result(#(PullSummary, Int), String) {
   let remaining = deadline - system.monotonic_ms()
   let count = list.length(pending)
-  case count == 0 || remaining < 120_000 {
+  case
+    count == 0 || remaining < 120_000 || update_checkpoint.active(layout.root)
+  {
     True -> Ok(#(collected, count))
     False -> {
       use batch <- result.try(shorts_catalog.write_batch(

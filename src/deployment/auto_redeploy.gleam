@@ -45,15 +45,17 @@ pub fn once(
     10_000,
   ))
   use health <- result.try(effect.health(installation))
-  case health.downloads {
-    "running" ->
+  case
+    health.downloads == "running" && !checks.checkpoint_supported(installation)
+  {
+    True ->
       Ok(
         json.object([
           #("status", json.string("deferred")),
           #("reason", json.string("subscription poll is active")),
         ]),
       )
-    _ -> {
+    False -> {
       let source = installation.app <> "/deployment-source"
       use _ <- result.try(
         case simplifile.is_directory(source) |> result.unwrap(False) {
@@ -121,7 +123,7 @@ pub fn once(
               "--wait-idle",
             ],
             source,
-            1_800_000,
+            5_400_000,
           ))
           Ok(
             json.object([

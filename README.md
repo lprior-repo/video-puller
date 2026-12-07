@@ -994,3 +994,36 @@ mkdir -p /var/lib/video-puller/downloads
 - [Gleam Standard Library](https://hexdocs.pm/gleam_stdlib/)
 - [Claude Code](https://claude.ai/claude-code)
 - [Just Task Runner](https://just.systems/)
+
+### Unattended Mac maintenance
+
+Run `deploy/macos/install-maintenance.sh` from a tested checkout to install an
+independent command in `INSTALL_DIR/bin/video-puller-maintenance`. Its checks
+continue when the downloader is offline. The `check` command reports pending
+incidents with stable IDs, and `ack ID` records successful delivery. Schedule
+an external mail runner to send only pending incidents. Keep delivery
+credentials out of the LaunchAgent and the repository.
+
+`backup` makes an encrypted archive of SQLite state, subscription lists,
+download history, playback receipts, and recovery receipts. It excludes
+credentials and media. It verifies a scratch extraction before publishing
+the artifact. Supply the private 0600 `INSTALL_DIR/maintenance/recovery-key`
+to the backup command through its local file path. Store another copy of the
+key separately from any uploaded archive. `restore-check PATH` decrypts and
+verifies an encrypted archive in a scratch directory. Offsite receipt
+commands track whether today's artifact was read back successfully.
+
+`housekeeping` preserves two recent rollout records and prunes older
+recognized rollout directories after two weeks. It uses the deployment lock
+and only trims the configured app-owned log files while downloads are idle.
+The log tail stays in its companion .previous file. `readiness` checks the
+installed launch agents, external drive, app health, Plex playback, and local
+power settings without restarting the Mac. For a full reboot drill, unlock
+FileVault after restart, rerun readiness, and compare it with the pre-reboot
+result while the next scheduled poll begins.
+
+After a release with checkpoint support is installed, subsequent tested
+releases pause new subscription work between channels or Shorts batches and
+wait for in-flight work before activation. Checkpoint requests expire if the
+deployer disappears. The Shorts pass also yields before the next regular
+upload scan whenever that scan can be scheduled within the poll interval.

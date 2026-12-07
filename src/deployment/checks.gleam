@@ -10,6 +10,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import infra/platform
+import infra/plex
 import simplifile
 import tooling/system.{Element, Text}
 
@@ -37,6 +38,15 @@ pub type Workflow {
     conclusion: String,
     url: String,
   )
+}
+
+pub fn checkpoint_supported(installation: Installation) -> Bool {
+  case simplifile.read(installation.app <> "/RELEASE.json") {
+    Ok(manifest) ->
+      json.parse(manifest, decode.at(["checkpoint_drain"], decode.bool))
+      |> result.unwrap(False)
+    Error(_) -> False
+  }
 }
 
 pub fn env(
@@ -395,6 +405,36 @@ pub fn verify_plex(installation: Installation) -> Result(json.Json, String) {
             }
           }
         }
+      }
+    }
+  }
+}
+
+pub fn plex_indexed_paths(
+  installation: Installation,
+) -> Result(List(String), String) {
+  use token <- result.try(plex_token(installation))
+  let section = env(installation, "PLEX_SECTION_ID", "")
+  let base = trim_slash(env(installation, "PLEX_URL", ""))
+  case base != "" && int.parse(section) != Error(Nil) {
+    False -> Error("Invalid managed Plex section")
+    True -> {
+      let listing =
+        base
+        <> "/library/sections/"
+        <> section
+        <> "/all?type=4&X-Plex-Container-Start=0&X-Plex-Container-Size=100000"
+      use response <- result.try(system.request(
+        listing,
+        [#("X-Plex-Token", token)],
+        12_000,
+      ))
+      case response.status {
+        200 ->
+          bit_array.to_string(response.body)
+          |> result.replace_error("Unreadable Plex inventory")
+          |> result.try(plex.parse_section_paths_xml)
+        _ -> Error("Plex inventory request failed")
       }
     }
   }

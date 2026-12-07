@@ -137,7 +137,20 @@ pub fn deferred(
 
 /// Close a phase after its runner returns, including when an outer pool
 /// deadline stopped workers before they could record their own outcomes.
+pub fn defer_phase(data_root: String, phase: String, reason: String) -> Nil {
+  settle_phase(data_root, phase, "deferred", reason)
+}
+
 pub fn close_phase(data_root: String, phase: String, reason: String) -> Nil {
+  settle_phase(data_root, phase, "failed", reason)
+}
+
+fn settle_phase(
+  data_root: String,
+  phase: String,
+  status: String,
+  reason: String,
+) -> Nil {
   let directory = progress_directory(data_root)
   case simplifile.read_directory(directory) {
     Error(_) -> Nil
@@ -163,7 +176,7 @@ pub fn close_phase(data_root: String, phase: String, reason: String) -> Nil {
                           directory,
                           Snapshot(
                             ..snapshot,
-                            status: "failed",
+                            status: status,
                             message: truncate(reason, 240),
                             updated_at: now(),
                           ),
