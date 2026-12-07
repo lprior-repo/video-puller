@@ -26,7 +26,7 @@ pub type Snapshot {
   )
 }
 
-/// Prepare all workers for a phase. A new recent phase starts a fresh poll;
+/// Start a fresh poll for a recent or complete-window pass. A subsequent
 /// backfill keeps the recent phase's terminal rows visible to the UI.
 pub fn prepare_phase(
   data_root: String,
@@ -37,7 +37,7 @@ pub fn prepare_phase(
   let directory = progress_directory(data_root)
   let _ = simplifile.create_directory_all(directory)
   case phase {
-    "recent" -> clear_snapshots(directory)
+    "recent" | "window" -> clear_snapshots(directory)
     _ -> Nil
   }
   let timestamp = now()

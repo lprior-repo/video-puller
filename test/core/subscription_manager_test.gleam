@@ -192,6 +192,25 @@ pub fn phase_timeouts_never_exceed_remaining_deadline_test() {
   |> should.equal(#(0, 0))
 }
 
+pub fn complete_window_uses_configured_deadline_past_the_schedule_test() {
+  let configured_timeout_ms = 720 * 60_000
+  let interval_minutes = 360
+  subscription_manager.poll_time_budget(
+    configured_timeout_ms,
+    interval_minutes,
+    True,
+  )
+  |> should.equal(#(43_200_000, 43_320_000))
+  subscription_manager.poll_time_budget(
+    configured_timeout_ms,
+    interval_minutes,
+    False,
+  )
+  |> should.equal(#(21_480_000, 21_600_000))
+  subscription_manager.poll_time_budget(configured_timeout_ms, 1, False)
+  |> should.equal(#(1000, 60_000))
+}
+
 pub fn next_poll_delay_uses_poll_start_and_clamps_elapsed_test() {
   subscription_manager.next_poll_delay(1000, 1100, 360)
   |> should.equal(21_500)

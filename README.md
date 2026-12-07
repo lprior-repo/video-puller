@@ -145,8 +145,8 @@ manifest or unreadable history stops work instead of bypassing deduplication.
 
 At startup and before each six-hour poll, Plex episodes with a positive
 `viewCount` are removed from the managed library with their episode sidecars.
-Completion history is synced before unlinking, so cleanup cannot cause a later
-redownload. Partially watched videos and active/paused playback sessions remain. Missing or unreachable Plex causes
+Completion history is synced before unlinking. The default download policy
+keeps those IDs in subsequent download snapshots. Partially watched videos and active/paused playback sessions remain. Missing or unreachable Plex causes
 watched cleanup to skip and retry later. Age retention also preserves explicit
 requests found in ordinary channel folders. Cleanup can run below the free-space
 reserve on the UUID-verified external drive; downloads remain blocked until
@@ -271,9 +271,12 @@ gleam run -m storage_relocation_cli -- '/old/YouTube' '/new/YouTube'
 It updates paths only in the copied database, preserves completed-video IDs and
 scheduler settings, and invalidates generated downloader configs for regeneration.
 Rerunning it is safe. It refuses overlapping roots, symlinked roots or databases,
-and databases that identify the same physical file. Update the service's volume
-UUID and data/output/temp paths and the dedicated Plex library location before
-restarting. Keep the source until file checksums and playback are verified.
+and databases that identify the same physical file. Update the dedicated Plex
+library and LaunchAgent to the verified destination. For an installation from
+before the native deployment tools, use the [guarded LaunchAgent relocation
+helper at the last compatible release](https://github.com/lprior-repo/video-puller/blob/6daba89523a231c31c459405b728e096841ca411/deploy/macos/relocate_launchagent.py).
+Keep the original copy until the file checksums and Plex playback have been
+verified.
 
 The LaunchAgent starts the Gleam shipment directly; no Python coordinator is
 needed (`ytdl-sub` itself retains its normal Python runtime).
@@ -513,6 +516,16 @@ budget so a large channel list is not cut off at the backfill split. Each channe
 or rate-limit failure stops pending channel requests and skips backfill, allowing
 the scheduler to refresh the session and retry with backoff.
 
+Set `SUBSCRIPTION_COMPLETE_WINDOW=true` with a positive `SUBSCRIPTION_DAYS` to
+keep watched episodes for the rolling window and scan it in a single pass.
+This mode uses the full `POLL_TIMEOUT_MINUTES`, even when the next check would
+normally be due sooner. Scheduled checks wait for the active scan to finish.
+The scan retries recent YouTube IDs whose managed
+media disappeared after a completed download, using the dated per-show archive. The permanent
+download history stays intact. Existing and retired media, unknown dates, and
+paths that cannot be verified safely remain deduplicated. Age retention and
+the configured free-space reserve still apply.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `DATA_DIR` | Root for the engine layout and the download library | `./data` | No |
@@ -525,6 +538,7 @@ the scheduler to refresh the session and retry with backoff.
 | `YOUTUBE_SESSION_BROWSER` | Explicit opt-in to refresh local browser cookies before polling | Unset (disabled) | No |
 | `CHANNEL_TIMEOUT_MINUTES` | Per-channel deadline, clamped to 1–60 minutes | `10` | No |
 | `SUBSCRIPTION_BACKFILL` | Run the historical pass after recent uploads | `true` | No |
+| `SUBSCRIPTION_COMPLETE_WINDOW` | Keep watched episodes and retry missing media within a positive upload window | `false` | No |
 | `SUBSCRIPTION_DAYS` | Upload age limit for both passes; 0 means full history | `0` (`30` in macOS installer) | No |
 | `SUBSCRIPTION_SKIP_RESTRICTED` | Skip videos marked premium-only or subscriber-only by yt-dlp; missing availability metadata passes | `true` | No |
 | `POLL_ON_START` | Start an enabled subscription poll immediately at startup | `false` (`true` in macOS installer) | No |

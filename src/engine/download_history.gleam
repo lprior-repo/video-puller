@@ -4,13 +4,15 @@
 /// ytdl-sub's own per-show mapping archives are preserved separately and are
 /// imported during refresh so prior downloads remain known across relabels.
 import engine/media_info
+import engine/subscription_window
 import envoy
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set
 import gleam/string
 import infra/platform
 import simplifile
@@ -28,16 +30,62 @@ pub fn remember(data_root: String, video_id: String) -> Result(Nil, String) {
 /// Partially downloaded files are ignored; ytdl-sub mappings only contain
 /// entries finalized by the download transaction.
 pub fn refresh(data_root: String) -> Result(Int, String) {
+  refresh_with_window(data_root, None)
+  |> result.map(fn(history) { list.length(history.0) })
+}
+
+fn refresh_with_window(
+  data_root: String,
+  bounds: Option(#(Int, Int)),
+) -> Result(#(List(String), set.Set(String)), String) {
   use _ <- result.try(ensure_cache(data_root))
-  let previous = read_archive_ffi(data_root)
-  use lines <- result.try(previous)
+  use lines <- result.try(read_archive_ffi(data_root))
   use known <- result.try(parse_ids(lines))
-  use from_archives <- result.try(mapping_ids(data_root))
-  let from_media = completed_media_ids(data_root)
+  let #(library, retired_library) = library_roots(data_root)
+  use live <- result.try(walk_mappings(library, 0, bounds))
+  use retired <- result.try(walk_mappings(retired_library, 0, None))
+  let media = completed_media_ids(library, data_root)
   let all_ids =
-    list.unique(list.append(known, list.append(from_archives, from_media)))
+    list.unique(
+      list.flatten([
+        known,
+        list.map(live, pair_id),
+        list.map(retired, pair_id),
+        media,
+      ]),
+    )
   use _ <- result.try(remember_many(data_root, all_ids))
-  Ok(list.length(all_ids))
+  case bounds {
+    None -> Ok(#(all_ids, set.new()))
+    Some(_) -> {
+      let recoverable =
+        live
+        |> list.filter_map(fn(entry) {
+          case entry {
+            #(id, True) -> Ok(id)
+            #(_, False) -> Error(Nil)
+          }
+        })
+        |> set.from_list
+      let protected =
+        live
+        |> list.filter_map(fn(entry) {
+          case entry {
+            #(id, False) -> Ok(id)
+            #(_, True) -> Error(Nil)
+          }
+        })
+        |> list.append(list.map(retired, pair_id))
+        |> list.append(media)
+        |> list.append(completed_media_ids(retired_library, data_root))
+        |> set.from_list
+      Ok(#(all_ids, set.difference(recoverable, protected)))
+    }
+  }
+}
+
+fn pair_id(entry: #(String, Bool)) -> String {
+  entry.0
 }
 
 /// Return the current archive path for ytdl-sub's per-job snapshot option.
@@ -53,9 +101,36 @@ pub fn write_snapshot(
   snapshot_path: String,
 ) -> Result(Nil, String) {
   use _ <- result.try(refresh(data_root))
-  use _ <- result.try(ensure_parent(snapshot_path))
   use entries <- result.try(read_archive_ffi(data_root))
-  simplifile.write(snapshot_path, entries)
+  write_job_archive(snapshot_path, entries)
+}
+
+/// Permit recovery of known missing episodes in the rolling window. Only the
+/// job's temporary archive is filtered, so the permanent history is retained.
+pub fn write_window_snapshot(
+  data_root: String,
+  snapshot_path: String,
+  bounds: #(Int, Int),
+) -> Result(Nil, String) {
+  use #(_, recoverable) <- result.try(refresh_with_window(
+    data_root,
+    Some(bounds),
+  ))
+  use known <- result.try(known_ids(data_root))
+  let contents =
+    known
+    |> list.filter(fn(id) { !set.contains(recoverable, id) })
+    |> list.map(fn(id) { "youtube " <> id <> "\n" })
+    |> string.concat
+  write_job_archive(snapshot_path, contents)
+}
+
+fn write_job_archive(path: String, contents: String) -> Result(Nil, String) {
+  use _ <- result.try(ensure_parent(path))
+  // An interrupted ytdl-sub job may leave a private backup it would restore
+  // over the freshly generated snapshot the next time this channel runs.
+  use _ <- result.try(clear_job_backup_ffi(path <> ".backup"))
+  simplifile.write(path, contents)
   |> result.map_error(fn(_) { "cannot write download archive snapshot" })
 }
 
@@ -105,17 +180,11 @@ fn valid_archive_line(line: String) -> Bool {
   }
 }
 
-fn mapping_ids(data_root: String) -> Result(List(String), String) {
-  use roots <- result.try(
-    list.try_map(library_roots(data_root), fn(path) { walk_mappings(path, 0) }),
-  )
-  Ok(list.flatten(roots) |> list.unique)
-}
-
 fn walk_mappings(
   directory: String,
   depth: Int,
-) -> Result(List(String), String) {
+  bounds: Option(#(Int, Int)),
+) -> Result(List(#(String, Bool)), String) {
   case depth > 8 || not_real_directory(directory) {
     True -> Ok([])
     False ->
@@ -130,12 +199,12 @@ fn walk_mappings(
             {
               True ->
                 case real_file(path) {
-                  True -> read_mapping_ids(path)
+                  True -> read_mapping(path, directory, bounds)
                   False -> Ok([])
                 }
               False ->
                 case real_directory(path) {
-                  True -> walk_mappings(path, depth + 1)
+                  True -> walk_mappings(path, depth + 1, bounds)
                   False -> Ok([])
                 }
             }
@@ -145,36 +214,86 @@ fn walk_mappings(
   }
 }
 
-fn read_mapping_ids(path: String) -> Result(List(String), String) {
-  case simplifile.read(path) {
-    Error(_) -> Error("cannot read ytdl-sub download archive " <> path)
-    Ok(contents) ->
-      case json.parse(contents, decode.dict(decode.string, mapping_decoder())) {
-        Error(_) -> Error("cannot parse ytdl-sub download archive " <> path)
-        Ok(entries) ->
-          dict.to_list(entries)
-          |> list.try_map(fn(entry) {
-            case entry {
-              #(id, extractor) ->
-                case string.lowercase(extractor) == "youtube" && valid_id(id) {
-                  True -> Ok([id])
-                  False -> Ok([])
-                }
-            }
-          })
-          |> result.map(list.flatten)
-      }
-  }
+type Mapping {
+  Mapping(
+    extractor: String,
+    upload_date: Option(String),
+    file_names: List(String),
+  )
 }
 
-fn mapping_decoder() -> decode.Decoder(String) {
+fn read_mapping(
+  path: String,
+  directory: String,
+  bounds: Option(#(Int, Int)),
+) -> Result(List(#(String, Bool)), String) {
+  use contents <- result.try(
+    simplifile.read(path)
+    |> result.map_error(fn(_) {
+      "cannot read ytdl-sub download archive " <> path
+    }),
+  )
+  use entries <- result.try(
+    json.parse(contents, decode.dict(decode.string, mapping_decoder()))
+    |> result.map_error(fn(_) {
+      "cannot parse ytdl-sub download archive " <> path
+    }),
+  )
+  dict.to_list(entries)
+  |> list.filter_map(fn(entry) {
+    let #(id, mapping) = entry
+    case string.lowercase(mapping.extractor) == "youtube" && valid_id(id) {
+      False -> Error(Nil)
+      True -> {
+        let recoverable = case bounds {
+          Some(window) ->
+            subscription_window.includes(window, mapping.upload_date)
+            && missing_media(directory, mapping.file_names)
+          None -> False
+        }
+        Ok(#(id, recoverable))
+      }
+    }
+  })
+  |> Ok
+}
+
+fn mapping_decoder() -> decode.Decoder(Mapping) {
   use extractor <- decode.field("extractor", decode.string)
-  decode.success(extractor)
+  use upload_date <- decode.optional_field(
+    "upload_date",
+    None,
+    decode.one_of(decode.optional(decode.string), [decode.success(None)]),
+  )
+  use file_names <- decode.optional_field(
+    "file_names",
+    [],
+    decode.one_of(decode.list(decode.string), [decode.success([])]),
+  )
+  decode.success(Mapping(extractor, upload_date, file_names))
 }
 
-fn completed_media_ids(data_root: String) -> List(String) {
-  library_roots(data_root)
-  |> list.flat_map(fn(path) { walk_media(path, 0) })
+fn missing_media(directory: String, file_names: List(String)) -> Bool {
+  case list.filter(file_names, is_media_file) {
+    [] -> False
+    paths -> list.all(paths, fn(path) { missing_episode(directory, path) })
+  }
+}
+
+fn missing_episode(directory: String, path: String) -> Bool {
+  case string.split(path, "/") {
+    [season, name] if name != "" && name != "." && name != ".." ->
+      string.starts_with(season, "Season ")
+      && simplifile.is_symlink(directory <> "/" <> season) == Ok(False)
+      && simplifile.is_symlink(directory <> "/" <> path) == Ok(False)
+      && simplifile.file_info(directory <> "/" <> path)
+      == Error(simplifile.Enoent)
+    _ -> False
+  }
+}
+
+fn completed_media_ids(library_dir: String, data_root: String) -> List(String) {
+  walk_media(library_dir, 0)
   |> list.filter_map(fn(path) {
     case media_info.read(path, data_root <> "/cache/video-metadata") {
       Some(metadata) ->
@@ -192,12 +311,12 @@ fn completed_media_ids(data_root: String) -> List(String) {
   |> list.unique
 }
 
-fn library_roots(data_root: String) -> List(String) {
+fn library_roots(data_root: String) -> #(String, String) {
   let library = case envoy.get("LIBRARY_DIR") {
     Ok(path) if path != "" -> platform.absolute_path(path)
     _ -> data_root <> "/library"
   }
-  [library, platform.join(platform.dirname(library), "retired-library")]
+  #(library, platform.join(platform.dirname(library), "retired-library"))
 }
 
 fn walk_media(directory: String, depth: Int) -> List(String) {
@@ -282,3 +401,6 @@ fn remember_many_ffi(
   data_root: String,
   ids: List(String),
 ) -> Result(Nil, String)
+
+@external(erlang, "download_history_ffi", "clear_job_backup")
+fn clear_job_backup_ffi(path: String) -> Result(Nil, String)

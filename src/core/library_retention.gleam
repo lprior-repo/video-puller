@@ -2,14 +2,13 @@
 /// ytdl-sub archives so future polls do not fetch removed videos again.
 import core/episode_sidecars
 import engine/download_history
+import engine/subscription_window
 import engine/ytdl_sub
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import simplifile
-
-const seconds_per_day = 86_400
 
 pub type PruneSummary {
   PruneSummary(
@@ -53,8 +52,7 @@ pub fn prune(
             _, _ -> ids
           }
         })
-      let cutoff =
-        utc_midnight(now_seconds) - layout.download_days * seconds_per_day
+      let cutoff = subscription_window.cutoff(now_seconds, layout.download_days)
       case regular_channels {
         [] -> Ok(PruneSummary([], [], Some(cutoff)))
         _ -> {
@@ -276,8 +274,4 @@ fn drop_extension(filename: String) -> String {
     [_extension, ..rest] -> rest |> list.reverse |> string.join(".")
     [] -> filename
   }
-}
-
-fn utc_midnight(now_seconds: Int) -> Int {
-  now_seconds - now_seconds % seconds_per_day
 }

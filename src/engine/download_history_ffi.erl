@@ -1,5 +1,13 @@
 -module(download_history_ffi).
--export([remember/2, remember_many/2, read_archive/1]).
+-export([remember/2, remember_many/2, read_archive/1, clear_job_backup/1]).
+
+clear_job_backup(Path) ->
+    case file:delete(Path) of
+        ok -> {ok, nil};
+        {error, enoent} -> {ok, nil};
+        {error, Reason} ->
+            {error, <<"cannot clear interrupted job archive: ", (format_error(Reason))/binary>>}
+    end.
 
 remember(DataRoot, VideoId) ->
     Path = archive_path(DataRoot),

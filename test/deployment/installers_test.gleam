@@ -166,10 +166,18 @@ fn macos(value: Fixture, replacement: Bool) -> system.CommandResult {
       !{ list.key_find(value.env, key) |> result.is_ok }
     })
     |> list.flat_map(fn(key) { ["-u", key] })
+  let explicit_empty =
+    value.env
+    |> list.filter_map(fn(entry) {
+      case entry {
+        #("YOUTUBE_SESSION_BROWSER", "") -> Ok("YOUTUBE_SESSION_BROWSER=")
+        _ -> Error(Nil)
+      }
+    })
   let assert Ok(output) =
     system.run_with_env(
       "env",
-      list.append(unset, [
+      list.append(list.append(unset, explicit_empty), [
         "bash",
         "-c",
         "shopt "
@@ -368,7 +376,7 @@ pub fn macos_incomplete_refresh_keeps_previous_agent_test() {
 
 pub fn macos_explicit_empty_browser_disables_refresh_test() {
   support.with_directory(fn(root) {
-    let value = fixture(root)
+    let value = fixture(root) |> setting("YOUTUBE_SESSION_BROWSER", "")
     support.write(
       value.plist,
       plist.document([

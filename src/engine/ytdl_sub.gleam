@@ -13,6 +13,7 @@ import engine/subscription_pool
 import engine/subscription_progress
 import engine/subscription_recovery
 import engine/subscription_settings
+import engine/subscription_window
 import engine/youtube_request_options
 import engine/youtube_session
 import envoy
@@ -1143,7 +1144,7 @@ pub fn run_pull_with_progress(
   timeout_ms: Int,
   finished: fn(Result(PullSummary, String)) -> Nil,
 ) -> Result(PullSummary, String) {
-  let phase = phase_name(subscriptions_file)
+  let phase = phase_name(layout, subscriptions_file)
   let workers = layout.workers
   case simplifile.read(subscriptions_file <> ".jobs") {
     Ok(manifest) -> {
@@ -1177,7 +1178,7 @@ pub fn run_pull_with_progress(
                   youtube_session.refresh,
                 ))
                 run_single(
-                  layout.root,
+                  layout,
                   phase,
                   worker_key(job.0),
                   channel_label(job.1),
@@ -1290,7 +1291,7 @@ fn executable_path(command: String) -> String {
 }
 
 fn run_single(
-  data_root: String,
+  layout: Layout,
   phase: String,
   worker_key: String,
   channel: String,
@@ -1300,6 +1301,7 @@ fn run_single(
   snapshot_path: String,
   timeout_ms: Int,
 ) -> Result(PullSummary, String) {
+  let data_root = layout.root
   subscription_progress.start(
     data_root,
     phase,
@@ -1307,9 +1309,15 @@ fn run_single(
     channel,
     phase_total,
   )
-  let archive_ready = case string.is_empty(snapshot_path) {
-    True -> Ok(Nil)
-    False -> download_history.write_snapshot(data_root, snapshot_path)
+  let archive_ready = case string.is_empty(snapshot_path), phase == "window" {
+    True, _ -> Ok(Nil)
+    False, True ->
+      download_history.write_window_snapshot(
+        data_root,
+        snapshot_path,
+        subscription_window.current_bounds(layout.download_days),
+      )
+    False, False -> download_history.write_snapshot(data_root, snapshot_path)
   }
   case archive_ready {
     Error(message) -> {
@@ -1392,10 +1400,14 @@ fn run_engine(
   outcome
 }
 
-fn phase_name(subscriptions_file: String) -> String {
-  case string.contains(subscriptions_file, "recent") {
-    True -> "recent"
-    False -> "backfill"
+fn phase_name(layout: Layout, subscriptions_file: String) -> String {
+  case
+    subscriptions_file == layout.recent_subscriptions_file,
+    subscription_window.enabled(layout.download_days)
+  {
+    True, _ -> "recent"
+    False, True -> "window"
+    False, False -> "backfill"
   }
 }
 

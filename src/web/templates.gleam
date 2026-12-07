@@ -12,6 +12,7 @@ import domain/subscription_types.{
 import domain/types.{type VideoJob}
 import engine/subscription_progress.{type Snapshot, Snapshot}
 import engine/subscription_settings.{type Settings}
+import engine/subscription_window
 import engine/ytdlp
 import gleam/int
 import gleam/list
@@ -1848,9 +1849,10 @@ pub fn subscriptions_page(
           <> ytdlp_version,
         ),
       ]),
-      p([], [
-        text(watched_cleanup_note()),
-      ]),
+      case subscription_window.enabled(settings.days) {
+        True -> text("")
+        False -> p([], [text(watched_cleanup_note())])
+      },
     ]),
     script([], subscription_live_refresh_script()),
   ])
@@ -2119,6 +2121,7 @@ pub fn subscription_progress_summary(
         ]),
         phase_progress("Recent uploads", "recent", progress),
         phase_progress("Backfill check", "backfill", progress),
+        phase_progress("Complete upload window", "window", progress),
       ])
     }
   }
@@ -2338,7 +2341,7 @@ pub fn subscription_settings_form(
               ],
               [
                 text(
-                  "0 keeps all available history. A positive value limits downloads to that many days and automatically removes older managed channel videos. Removed video IDs stay archived so they are not downloaded again.",
+                  "Filters subscriptions by upload date. Set to 0 for unlimited history. A positive limit automatically removes older managed channel videos.",
                 ),
               ],
             ),

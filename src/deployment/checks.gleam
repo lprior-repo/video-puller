@@ -103,11 +103,15 @@ pub fn decode_installation(
     json.parse(contents, decoder)
     |> result.replace_error("Invalid LaunchAgent configuration"),
   )
-  let #(label, app, keep_alive, arguments, environment) = values
-  use app <- result.try(system.canonical_path(app))
+  let #(label, configured_app, keep_alive, arguments, environment) = values
+  use app <- result.try(system.canonical_path(configured_app))
+  let executable_suffix = "/build/erlang-shipment/entrypoint.sh"
   case
     label == "local.video-puller"
-    && arguments == [app <> "/build/erlang-shipment/entrypoint.sh", "run"]
+    && {
+      arguments == [configured_app <> executable_suffix, "run"]
+      || arguments == [app <> executable_suffix, "run"]
+    }
   {
     False -> Error("Unexpected LaunchAgent executable; installation unchanged")
     True ->

@@ -56,7 +56,7 @@ pub fn progress_updates_track_percent_and_terminal_status_test() {
   completed.phase_total |> should.equal(1)
 }
 
-pub fn recent_phase_clears_old_rows_and_backfill_keeps_recent_test() {
+pub fn poll_start_replaces_old_rows_and_second_pass_keeps_recent_test() {
   let root = "/tmp/test_subscription_progress_phases"
   subscription_progress.prepare_phase(
     root,
@@ -76,6 +76,15 @@ pub fn recent_phase_clears_old_rows_and_backfill_keeps_recent_test() {
   list.length(snapshots) |> should.equal(2)
   list.any(snapshots, fn(row) { row.phase == "recent" }) |> should.be_true()
   list.any(snapshots, fn(row) { row.phase == "backfill" }) |> should.be_true()
+
+  subscription_progress.prepare_phase(
+    root,
+    "window",
+    [#("channel-a", "Fireship")],
+    1,
+  )
+  let assert [window] = subscription_progress.read_snapshots(root)
+  window.phase |> should.equal("window")
 }
 
 pub fn progress_resets_percent_at_next_video_and_closes_unfinished_workers_test() {

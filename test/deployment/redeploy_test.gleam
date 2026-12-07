@@ -312,7 +312,7 @@ pub fn incompatible_launchagent_rejected_before_commands_test() {
       value.installation.agent,
       string.replace(
         value.agent,
-        value.installation.app <> "/build/erlang-shipment/entrypoint.sh",
+        root <> "/app/build/erlang-shipment/entrypoint.sh",
         "/unrelated/program",
       ),
     )

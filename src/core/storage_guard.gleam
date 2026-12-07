@@ -130,9 +130,40 @@ fn loop() -> Nil {
 }
 
 fn command(name: String, args: List(String)) -> Result(String, String) {
+  case probe(name, args) {
+    Ok(output) -> Ok(output)
+    Error(first_error) -> {
+      // A transient command failure can interrupt a long poll on a healthy
+      // drive. Retry once before failing closed. The returned identity and
+      // free space are still checked by the caller.
+      process.sleep(150)
+      case probe(name, args) {
+        Ok(output) -> Ok(output)
+        Error(second_error) ->
+          Error(
+            "Cannot verify external storage with "
+            <> name
+            <> " ("
+            <> first_error
+            <> "; "
+            <> second_error
+            <> "); downloads stopped",
+          )
+      }
+    }
+  }
+}
+
+fn probe(name: String, args: List(String)) -> Result(String, String) {
   case shell.run_with_timeout(name, args, 5000) {
     Ok(output) if output.exit_code == 0 -> Ok(output.stdout)
-    _ -> Error("Cannot verify external storage; downloads stopped")
+    Ok(output) -> Error("exit " <> int.to_string(output.exit_code))
+    Error(shell.ExecutionError(message)) ->
+      case string.contains(string.lowercase(message), "timeout") {
+        True -> Error("timed out")
+        False -> Error("execution failed")
+      }
+    Error(shell.InvalidCommand(_)) -> Error("invalid command")
   }
 }
 
