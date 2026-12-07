@@ -142,6 +142,7 @@ pub fn stage_release(
       #("commit", json.string(revision)),
       #("branch", json.string("main")),
       #("deployed_at", json.string(system.utc_timestamp())),
+      #("checkpoint_drain", json.bool(True)),
       #(
         "shipment_sha256",
         json.object(

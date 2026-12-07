@@ -14,6 +14,7 @@ import engine/subscription_metadata
 import engine/subscription_recovery
 import engine/subscription_window
 import engine/takeout
+import engine/update_checkpoint
 import engine/youtube_session
 import engine/ytdl_sub
 import envoy
@@ -423,6 +424,40 @@ fn finish_poll(
   state: SubscriptionState,
   outcome: Result(ytdl_sub.PullSummary, String),
 ) -> actor.Next(SubscriptionState, SubscriptionMessage) {
+  case update_checkpoint.active(ytdl_sub.layout_from_env().root) {
+    True -> finish_for_update(state)
+    False -> finish_ordinary_poll(state, outcome)
+  }
+}
+
+fn finish_for_update(
+  state: SubscriptionState,
+) -> actor.Next(SubscriptionState, SubscriptionMessage) {
+  let _ =
+    reconcile_library(
+      state.db,
+      ytdl_sub.layout_from_env().library_dir,
+      get_timestamp(),
+    )
+  clear_worker_monitor(state.worker_monitor)
+  let recovery = subscription_recovery.State(..state.recovery, status: "idle")
+  recovery_store.save(recovery)
+  let ready =
+    SubscriptionState(
+      ..state,
+      recovery: recovery,
+      is_polling: False,
+      worker: None,
+      worker_monitor: None,
+    )
+  io.println("Subscription poll reached an update checkpoint")
+  actor.continue(arm_next_poll_after(disarm_watchdog(ready), 15_000))
+}
+
+fn finish_ordinary_poll(
+  state: SubscriptionState,
+  outcome: Result(ytdl_sub.PullSummary, String),
+) -> actor.Next(SubscriptionState, SubscriptionMessage) {
   let timestamp = get_timestamp()
   let _ = subscription_repo.update_last_poll(state.db, timestamp)
   let library_dir = ytdl_sub.layout_from_env().library_dir
@@ -509,9 +544,12 @@ fn run_pull_worker(
   db: Db,
   layout: ytdl_sub.Layout,
   timeout_ms: Int,
+  interval_minutes: Int,
   complete_window: Bool,
 ) -> Result(ytdl_sub.PullSummary, String) {
-  let deadline = monotonic_milliseconds() + timeout_ms
+  let started = monotonic_milliseconds()
+  let deadline = started + timeout_ms
+  let next_regular = started + safe_minutes(interval_minutes) * 60_000
 
   use _ <- result.try(youtube_session.refresh())
 
@@ -539,9 +577,17 @@ fn run_pull_worker(
       }
       case
         subscription_metadata.archive_shorts()
+        && !update_checkpoint.active(layout.root)
+        && int.min(deadline, next_regular) - monotonic_milliseconds() >= 240_000
         && list.any(channels, ytdl_sub.has_shorts_tab)
       {
-        True -> run_shorts_pass(layout, deadline, db, uploads)
+        True ->
+          run_shorts_pass(
+            layout,
+            int.min(deadline, next_regular - 90_000),
+            db,
+            uploads,
+          )
         False -> uploads
       }
     }
@@ -904,7 +950,15 @@ fn poll_execution(
       let #(timeout_ms, watchdog_ms) =
         poll_time_budget(pull_timeout_ms(), interval, complete_window)
       #(
-        fn() { run_pull_worker(state.db, layout, timeout_ms, complete_window) },
+        fn() {
+          run_pull_worker(
+            state.db,
+            layout,
+            timeout_ms,
+            interval,
+            complete_window,
+          )
+        },
         watchdog_ms,
       )
     }
@@ -917,6 +971,15 @@ fn poll_execution(
 
 /// Start one engine poll in its own process, with a watchdog
 fn start_poll(
+  state: SubscriptionState,
+) -> actor.Next(SubscriptionState, SubscriptionMessage) {
+  case update_checkpoint.active(ytdl_sub.layout_from_env().root) {
+    True -> actor.continue(arm_next_poll_after(state, 15_000))
+    False -> launch_poll(state)
+  }
+}
+
+fn launch_poll(
   state: SubscriptionState,
 ) -> actor.Next(SubscriptionState, SubscriptionMessage) {
   let recovery =
