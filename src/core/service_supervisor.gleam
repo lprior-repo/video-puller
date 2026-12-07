@@ -4,6 +4,7 @@
 /// after it, while leaving independent upstream children running.
 import core/managed_trash
 import core/manager
+import core/playback_monitor
 import core/state_backup
 import core/storage_guard
 import core/subscription_manager.{type SubscriptionMessage}
@@ -74,6 +75,11 @@ pub fn start(
   |> static_supervisor.add(server.supervised(db, subscription_subject))
   |> static_supervisor.add(plex_child())
   |> static_supervisor.add(backup_child(db))
+  |> static_supervisor.add(
+    supervision.worker(fn() {
+      Ok(actor.Started(pid: playback_monitor.start(), data: Nil))
+    }),
+  )
   |> static_supervisor.start
   |> result.map(fn(started) {
     Services(started.data, started.pid, subscription_subject)

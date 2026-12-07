@@ -228,9 +228,15 @@ pub fn subscriptions_page_includes_upload_window_and_download_nav_test() {
       None,
       [],
       112,
+      Some(8),
     )
     |> to_document_string
   let nav = templates.layout("Download", html.div([], []))
+  page
+  |> string.contains(
+    "8 videos observed watched end to end in the last 90 days.",
+  )
+  |> should.be_true()
 
   page |> string.contains("30 day upload window") |> should.be_true()
   page

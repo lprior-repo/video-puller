@@ -533,6 +533,26 @@ video age limit. Both passes share the configured poll budget and storage
 reserve. Plex also receives source episode titles, full descriptions and upload
 dates when those fields are supplied. Local artwork, files and caption tracks
 remain managed by the media preset.
+The Shorts pass lists IDs before requesting heavy metadata. It saves each
+bounded batch before proceeding, and reports any catalog entries left for
+another poll when the channel reaches its time limit.
+
+Set `PLEX_PLAYBACK_ACCOUNT_ID` to the numeric account ID of the Plex profile
+whose playback should count. Video Puller observes the configured YouTube
+section at playback time and requires continuous progress from the beginning
+to within the final second or 1% of the duration, whichever is smaller. It
+does not use Plex's marked-played flag as evidence. Existing history without
+observed progress is kept. The subscriptions page shows the number of distinct
+videos observed as completed in the last 90 days.
+
+At the next reconciliation, completed videos leave the scanned library once
+Plex reports no active playback. Their IDs are kept so both subscription passes
+skip them. Removed channels also leave the library once they are idle. Re-adding
+a channel during its recovery period restores its archived media. Set
+`MEDIA_RECOVERY_DAYS=7` to reclaim retired channel and completed episode storage
+after seven days and after Plex has cleared their entries. An unset recovery
+period keeps the files indefinitely. Previous unmarked channel archives remain
+recoverable until explicitly enrolled.
 
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|

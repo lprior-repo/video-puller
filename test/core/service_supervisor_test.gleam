@@ -62,6 +62,9 @@ pub fn production_tree_restarts_subscription_and_real_mist_server_test() {
   initial_module(first_storage) |> should.equal("core@storage_guard")
   initial_module(first_plex) |> should.equal("infra@plex")
   initial_module(first_backup) |> should.equal("core@state_backup")
+  child_by_id(services.supervisor_pid, 7)
+  |> initial_module
+  |> should.equal("core@playback_monitor")
   let first_http = wait_for_http_child(services.supervisor_pid)
   wait_for_routes() |> should.be_true()
 

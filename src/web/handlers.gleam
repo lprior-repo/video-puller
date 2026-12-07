@@ -11,6 +11,7 @@ import domain/subscription_types.{
 import domain/types
 import engine/channel_import.{ImportSummary}
 import engine/nfo
+import engine/playback_history
 import engine/recovery_store
 import engine/shell
 import engine/subscription_progress
@@ -1141,6 +1142,15 @@ fn legacy_subscriptions(ctx: Context) -> Response {
       subscription_progress.read_snapshots(layout.root),
       subscription_repo.count_downloaded(ctx.db)
         |> result.unwrap(0),
+      case envoy.get("PLEX_PLAYBACK_ACCOUNT_ID") {
+        Ok(value) if value != "" ->
+          playback_history.count_since(
+            layout.root,
+            get_timestamp() - 90 * 86_400,
+          )
+          |> option.from_result
+        _ -> None
+      },
     ),
   )
   |> html_response(200, _)

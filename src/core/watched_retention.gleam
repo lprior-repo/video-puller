@@ -1,10 +1,14 @@
 /// Remove completed media Plex reports as watched, while recording a durable
 /// video-ID completion entry before unlinking any owned file.
 import core/episode_sidecars
+import core/media_recovery
+import engine/download_history
+import engine/playback_history
 import engine/ytdl_sub
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
+import gleam/set
 import gleam/string
 import infra/platform
 import infra/plex
@@ -28,6 +32,40 @@ pub fn cleanup(
   }
 }
 
+/// Reconcile recorded end-to-end observations with the current Plex snapshot.
+pub fn reconcile_observed(
+  layout: ytdl_sub.Layout,
+  now: Int,
+) -> Result(WatchedSummary, String) {
+  use complete <- result.try(playback_history.completed_set(layout.root))
+  case set.size(complete) {
+    0 -> Ok(WatchedSummary([], []))
+    _ -> {
+      use protected <- result.try(plex.cleanup_protected_paths_result())
+      case protected {
+        None -> Ok(WatchedSummary([], []))
+        Some(protected) -> {
+          let paths =
+            ytdl_sub.list_library_media(layout.library_dir)
+            |> list.filter(fn(path) {
+              let video = ytdl_sub.to_discovered_video(layout.library_dir, path)
+              set.contains(complete, video.video_id)
+            })
+            |> plex.exclude_active_paths(protected)
+          prune_with(
+            layout,
+            paths,
+            fn(id) { download_history.remember(layout.root, id) },
+            fn(id, files) {
+              media_recovery.archive_episode(layout.root, id, files, now)
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
 /// Testable cleanup operation over an already validated Plex path snapshot.
 /// Candidate paths are discovered by walking real directories under the
 /// library root, rather than trusting paths supplied by Plex.
@@ -35,6 +73,18 @@ pub fn prune(
   layout: ytdl_sub.Layout,
   watched_paths: List(String),
   remember: fn(String) -> Result(Nil, String),
+) -> Result(WatchedSummary, String) {
+  prune_with(layout, watched_paths, remember, fn(_, paths) {
+    simplifile.delete_all(paths)
+    |> result.replace_error("Cannot delete watched episode")
+  })
+}
+
+fn prune_with(
+  layout: ytdl_sub.Layout,
+  watched_paths: List(String),
+  remember: fn(String) -> Result(Nil, String),
+  remove: fn(String, List(String)) -> Result(Nil, String),
 ) -> Result(WatchedSummary, String) {
   let watched_paths = list.map(watched_paths, platform.path_key)
   case real_directory(layout.library_dir) {
@@ -44,7 +94,13 @@ pub fn prune(
         layout.library_dir,
         watched_paths,
       ))
-      prune_candidates(candidates, layout, remember, WatchedSummary([], []))
+      prune_candidates(
+        candidates,
+        layout,
+        remember,
+        remove,
+        WatchedSummary([], []),
+      )
     }
   }
 }
@@ -108,6 +164,7 @@ fn prune_candidates(
   candidates: List(String),
   layout: ytdl_sub.Layout,
   remember: fn(String) -> Result(Nil, String),
+  remove: fn(String, List(String)) -> Result(Nil, String),
   summary: WatchedSummary,
 ) -> Result(WatchedSummary, String) {
   case candidates {
@@ -115,7 +172,7 @@ fn prune_candidates(
     [path, ..rest] -> {
       let video = ytdl_sub.to_discovered_video(layout.library_dir, path)
       case stable_youtube_id(video.video_id, video.url) {
-        False -> prune_candidates(rest, layout, remember, summary)
+        False -> prune_candidates(rest, layout, remember, remove, summary)
         True -> {
           use _ <- result.try(
             remember(video.video_id)
@@ -123,11 +180,13 @@ fn prune_candidates(
               "cannot record watched video completion before deleting " <> path
             }),
           )
-          use _ <- result.try(delete_media_and_sidecars(path))
+          use files <- result.try(episode_files(path))
+          use _ <- result.try(remove(video.video_id, files))
           prune_candidates(
             rest,
             layout,
             remember,
+            remove,
             WatchedSummary(
               deleted_ids: [video.video_id, ..summary.deleted_ids],
               deleted_paths: [path, ..summary.deleted_paths],
@@ -139,7 +198,7 @@ fn prune_candidates(
   }
 }
 
-fn delete_media_and_sidecars(media_path: String) -> Result(Nil, String) {
+fn episode_files(media_path: String) -> Result(List(String), String) {
   let filename = basename(media_path)
   let parent = parent_path(media_path)
   let stem = drop_media_extension(filename)
@@ -160,11 +219,7 @@ fn delete_media_and_sidecars(media_path: String) -> Result(Nil, String) {
       case list.all(paths, real_file) {
         False ->
           Error("refusing to delete a symlinked episode file " <> media_path)
-        True ->
-          simplifile.delete_all(paths)
-          |> result.map_error(fn(_) {
-            "cannot delete watched media " <> media_path
-          })
+        True -> Ok(paths)
       }
     }
   }

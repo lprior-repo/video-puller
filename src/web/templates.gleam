@@ -1767,6 +1767,7 @@ pub fn subscriptions_page(
   plex_url: Option(String),
   progress: List(Snapshot),
   library_count: Int,
+  watched_count: Option(Int),
 ) -> Element(a) {
   div([], [
     div([class("subscriptions-title-row")], [
@@ -1832,6 +1833,16 @@ pub fn subscriptions_page(
     ),
     // Status stays lightweight; the rich media grid loads independently.
     subscription_live_fragment(status, progress, library_count),
+    case watched_count {
+      Some(count) ->
+        p([class("text-sm")], [
+          text(
+            int.to_string(count)
+            <> " videos observed watched end to end in the last 90 days.",
+          ),
+        ])
+      None -> text("")
+    },
     subscription_feed_placeholder(library_count),
     div([class("watched-cleanup-note")], [
       p([], [
@@ -1849,9 +1860,15 @@ pub fn subscriptions_page(
           <> ytdlp_version,
         ),
       ]),
-      case subscription_window.enabled(settings.days) {
-        True -> text("")
-        False -> p([], [text(watched_cleanup_note())])
+      case watched_count, subscription_window.enabled(settings.days) {
+        Some(_), _ ->
+          p([], [
+            text(
+              "Completed videos leave Plex after playback and are reconciled during subscription checks.",
+            ),
+          ])
+        None, True -> text("")
+        None, False -> p([], [text(watched_cleanup_note())])
       },
     ]),
     script([], subscription_live_refresh_script()),
