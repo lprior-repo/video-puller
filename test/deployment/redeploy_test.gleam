@@ -33,6 +33,24 @@ type Fixture {
   )
 }
 
+pub fn plist_reads_dictionaries_with_real_values_test() {
+  let xml =
+    plist.document([
+      #("fraction", "<real>0.75</real>"),
+      #("whole", "<real>1200</real>"),
+      #("sample", plist.string_value("test")),
+    ])
+  let assert Ok(properties) = plist.decode(xml)
+  let decoder = {
+    use fraction <- decode.field("fraction", decode.float)
+    use whole <- decode.field("whole", decode.float)
+    use sample <- decode.field("sample", decode.string)
+    decode.success(#(fraction, whole, sample))
+  }
+  json.parse(json.to_string(properties), decoder)
+  |> should.equal(Ok(#(0.75, 1200.0, "test")))
+}
+
 fn fixture(root: String) -> Fixture {
   let app = root <> "/app"
   let database = root <> "/media/video.db"

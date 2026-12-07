@@ -1,3 +1,4 @@
+import gleam/float
 import gleam/int
 import gleam/json
 import gleam/list
@@ -46,6 +47,16 @@ fn value_json(node: Xml) -> Result(json.Json, String) {
       int.parse(string.trim(text(node)))
       |> result.map(json.int)
       |> result.replace_error("Invalid property list integer")
+    Element("real", _, _) -> {
+      let value = string.trim(text(node))
+      case float.parse(value) {
+        Ok(number) -> Ok(json.float(number))
+        Error(_) ->
+          int.parse(value)
+          |> result.map(fn(number) { json.float(int.to_float(number)) })
+          |> result.replace_error("Invalid property list real")
+      }
+    }
     Element("true", _, _) -> Ok(json.bool(True))
     Element("false", _, _) -> Ok(json.bool(False))
     _ -> Error("Unsupported property list value")
