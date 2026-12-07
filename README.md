@@ -533,6 +533,9 @@ video age limit. Both passes share the configured poll budget and storage
 reserve. Plex also receives source episode titles, full descriptions and upload
 dates when those fields are supplied. Local artwork, files and caption tracks
 remain managed by the media preset.
+The Shorts pass lists IDs before requesting heavy metadata. It saves each
+bounded batch before proceeding, and reports any catalog entries left for
+another poll when the channel reaches its time limit.
 
 Set `PLEX_PLAYBACK_ACCOUNT_ID` to the numeric account ID of the Plex profile
 whose playback should count. Video Puller observes the configured YouTube

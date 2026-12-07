@@ -8,6 +8,7 @@ import domain/subscription_types.{type DiscoveredVideo, DiscoveredVideo}
 import engine/download_history
 import engine/media_info
 import engine/shell
+import engine/shorts_catalog
 import engine/subscription_metadata
 import engine/subscription_pool
 import engine/subscription_progress
@@ -25,6 +26,7 @@ import gleam/result
 import gleam/string
 import infra/platform
 import simplifile
+import tooling/system
 
 /// A configured YouTube channel.
 pub type Channel {
@@ -719,6 +721,10 @@ fn write_shorts_job(
         simplifile.write(path, config)
         |> result.map_error(fn(_) { "Cannot write Shorts subscription" }),
       )
+      use _ <- result.try(
+        simplifile.write(path <> ".url", source.url)
+        |> result.replace_error("Cannot write Shorts catalog source"),
+      )
       Ok(Some(job_manifest_line(layout.config_file, path, snapshot, serial)))
     }
   }
@@ -1396,21 +1402,146 @@ fn run_single(
       ))
     _, _ -> download_history.write_snapshot(data_root, snapshot_path)
   }
-  case archive_ready {
-    Error(message) -> {
-      let error = "cannot prepare idempotency archive: " <> message
-      subscription_progress.finish(data_root, phase, worker_key, Error(error))
-      Error(error)
+  let budget = int.min(timeout_ms, channel_timeout_ms())
+  let outcome = {
+    use _ <- result.try(archive_ready)
+    case phase {
+      "shorts" ->
+        run_shorts_channel(
+          layout,
+          worker_key,
+          config_file,
+          subscriptions_file,
+          snapshot_path,
+          budget,
+        )
+      _ ->
+        run_engine(
+          data_root,
+          phase,
+          worker_key,
+          config_file,
+          subscriptions_file,
+          budget,
+        )
+        |> result.map(fn(summary) { #(summary, 0) })
     }
-    Ok(Nil) ->
-      run_engine(
+  }
+  case outcome {
+    Ok(#(summary, remaining)) if remaining > 0 && summary.errors == [] ->
+      subscription_progress.deferred(
         data_root,
         phase,
         worker_key,
-        config_file,
-        subscriptions_file,
-        int.min(timeout_ms, channel_timeout_ms()),
+        int.to_string(remaining)
+          <> " Shorts remain after this channel's time budget",
       )
+    Ok(#(summary, _)) -> {
+      let terminal = case summary.errors {
+        [error, ..] -> Error(error)
+        [] -> Ok(summary)
+      }
+      subscription_progress.finish(data_root, phase, worker_key, terminal)
+    }
+    Error(error) ->
+      subscription_progress.finish(data_root, phase, worker_key, Error(error))
+  }
+  result.map(outcome, fn(row) { row.0 })
+}
+
+fn run_shorts_channel(
+  layout: Layout,
+  worker_key: String,
+  config: String,
+  subscriptions: String,
+  snapshot: String,
+  budget: Int,
+) -> Result(#(PullSummary, Int), String) {
+  let deadline = system.monotonic_ms() + budget
+  use url <- result.try(
+    simplifile.read(subscriptions <> ".url")
+    |> result.replace_error("Missing Shorts catalog source"),
+  )
+  use catalog <- result.try(shorts_catalog.fetch(
+    string.trim(url),
+    subscription_settings.load().skip_restricted,
+    int.min(budget, 120_000),
+  ))
+  use pending <- result.try(shorts_catalog.missing(catalog, snapshot))
+  run_shorts_batches(
+    layout,
+    worker_key,
+    config,
+    subscriptions,
+    snapshot,
+    deadline,
+    pending,
+    PullSummary(0, [], []),
+  )
+}
+
+fn run_shorts_batches(
+  layout: Layout,
+  worker_key: String,
+  config: String,
+  subscriptions: String,
+  snapshot: String,
+  deadline: Int,
+  pending: List(shorts_catalog.Entry),
+  collected: PullSummary,
+) -> Result(#(PullSummary, Int), String) {
+  let remaining = deadline - system.monotonic_ms()
+  let count = list.length(pending)
+  case count == 0 || remaining < 120_000 {
+    True -> Ok(#(collected, count))
+    False -> {
+      use batch <- result.try(shorts_catalog.write_batch(
+        subscriptions,
+        pending,
+        12,
+      ))
+      let result_of_batch =
+        run_engine(layout.root, "shorts", worker_key, config, batch, remaining)
+      let _ = simplifile.delete(batch)
+      use summary <- result.try(merge_summaries(Ok(collected), result_of_batch))
+      case summary.errors {
+        [_, ..] -> Ok(#(summary, count))
+        [] -> {
+          use _ <- result.try(
+            download_history.write_window_snapshot(layout.root, snapshot, #(
+              0,
+              subscription_window.current_bounds(0).1,
+            )),
+          )
+          use still_missing <- result.try(shorts_catalog.missing(
+            pending,
+            snapshot,
+          ))
+          case list.length(still_missing) >= count {
+            True ->
+              Ok(#(
+                PullSummary(..summary, errors: [
+                  "Shorts batch made no progress on the "
+                  <> int.to_string(count)
+                  <> " remaining catalog entries",
+                ]),
+                count,
+              ))
+            False ->
+              run_shorts_batches(
+                layout,
+                worker_key,
+                config,
+                subscriptions,
+                snapshot,
+                deadline,
+                still_missing,
+                summary,
+              )
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1480,15 +1611,6 @@ fn run_engine(
           )
       }
   }
-  let progress = case outcome {
-    Ok(summary) ->
-      case summary.errors {
-        [error, ..] -> Error(error)
-        [] -> outcome
-      }
-    Error(_) -> outcome
-  }
-  subscription_progress.finish(data_root, phase, worker_key, progress)
   outcome
 }
 
