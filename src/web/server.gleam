@@ -32,6 +32,7 @@ pub fn start_with_subscription(
 ) -> Result(Nil, String) {
   // Get configuration from environment
   let port = get_env_int("PORT", 8080)
+  let host = get_env_string("HOST", "127.0.0.1")
   let static_dir = get_env_string("STATIC_DIR", "./priv/static")
   let output_dir = get_env_string("OUTPUT_DIR", "./downloads")
   let secret_key = get_env_string("SECRET_KEY", generate_secret_key())
@@ -61,6 +62,7 @@ pub fn start_with_subscription(
     wisp_mist.handler(handler, secret_key)
     |> mist.new
     |> mist.port(port)
+    |> mist.bind(host)
     |> mist.start
   {
     Ok(_) -> {
@@ -90,6 +92,7 @@ pub fn start_supervised(
   subscription_manager: Subject(SubscriptionMessage),
 ) -> Result(actor.Started(Supervisor), actor.StartError) {
   let port = get_env_int("PORT", 8080)
+  let host = get_env_string("HOST", "127.0.0.1")
   let static_dir = get_env_string("STATIC_DIR", "./priv/static")
   let output_dir = get_env_string("OUTPUT_DIR", "./downloads")
   let secret_key = get_env_string("SECRET_KEY", generate_secret_key())
@@ -106,6 +109,7 @@ pub fn start_supervised(
   wisp_mist.handler(handler, secret_key)
   |> mist.new
   |> mist.port(port)
+  |> mist.bind(host)
   |> mist.start
 }
 

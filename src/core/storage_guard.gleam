@@ -8,6 +8,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import infra/platform
 
 pub fn check() -> Result(Nil, String) {
   use available <- result.try(free_space_kib())
@@ -23,9 +24,20 @@ pub fn check() -> Result(Nil, String) {
 /// Read space only after verifying the configured volume identity.
 pub fn free_space_kib() -> Result(Option(Int), String) {
   use _ <- result.try(check_volume())
-  case envoy.get("STORAGE_VOLUME") {
-    Error(_) | Ok("") -> Ok(None)
-    Ok(volume) -> {
+  let path = case envoy.get("STORAGE_CHECK_PATH") {
+    Ok(path) if path != "" -> Ok(path)
+    _ -> envoy.get("STORAGE_VOLUME")
+  }
+  case path, platform.is_windows() {
+    Error(_), _ | Ok(""), _ -> Ok(None)
+    Ok(volume), True -> {
+      use output <- result.try(platform.windows_command(["free-space", volume]))
+      case int.parse(string.trim(output)) {
+        Ok(free) if free >= 0 -> Ok(Some(free))
+        _ -> Error("Cannot check media-drive free space; downloads stopped")
+      }
+    }
+    Ok(volume), False -> {
       use output <- result.try(command("df", ["-k", volume]))
       let row =
         output
@@ -68,12 +80,28 @@ pub fn check_volume() -> Result(Nil, String) {
     Error(_) | Ok("") -> Ok(Nil)
     Ok(volume) -> {
       let uuid = envoy.get("STORAGE_VOLUME_UUID") |> result.unwrap("")
-      use info <- result.try(command("diskutil", ["info", "-plist", volume]))
-      case
-        plist_value(info, "MountPoint") == volume
-        && plist_value(info, "VolumeUUID") == uuid
-        && uuid != ""
-      {
+      use matches <- result.try(case platform.is_windows() {
+        True -> {
+          use actual <- result.try(
+            platform.windows_command(["volume-id", volume]),
+          )
+          Ok(
+            uuid != ""
+            && string.lowercase(string.trim(actual)) == string.lowercase(uuid),
+          )
+        }
+        False -> {
+          use info <- result.try(
+            command("diskutil", ["info", "-plist", volume]),
+          )
+          Ok(
+            plist_value(info, "MountPoint") == volume
+            && plist_value(info, "VolumeUUID") == uuid
+            && uuid != "",
+          )
+        }
+      })
+      case matches {
         True -> Ok(Nil)
         False ->
           Error(

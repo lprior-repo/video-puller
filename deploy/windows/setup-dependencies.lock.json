@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "artifacts": {
+    "inno_setup": {
+      "version": "7.1.1",
+      "url": "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe",
+      "sha256": "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+    },
+    "jellyfin": {
+      "version": "12.4",
+      "url": "https://repo.jellyfin.org/files/server/windows/stable/v12.4/amd64/jellyfin_12.4_windows-x64.exe",
+      "sha256": "52085ad1156450146ffdbda16c783683218bfcf9a6fa70b8232c7b6a36b4a9c6"
+    }
+  }
+}

@@ -77,9 +77,12 @@ Runtime Dependencies:
 ---------------------
 Install these before starting; the unit runs with PATH=/usr/local/bin:/usr/bin
 :/bin and only the data directory writable.
+The Linux installer also needs Gleam 1.19.1 and rebar3 from mise.toml to build
+the release. It does not install runtime or build dependencies.
 
-- Erlang/OTP >= 25.0 (tested with OTP 26+/28.x)
+- Erlang/OTP 28.0.2, matching mise.toml
   - The release uses erlang-shipment which bundles the BEAM files
+  - Install OTP separately; only the Windows Setup package bundles its runtime
   - Only the Erlang runtime is needed, not the full development environment
 - ytdl-sub (subscription pull engine). Install it system-wide, e.g.
       sudo PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install ytdl-sub
@@ -121,9 +124,12 @@ Subscriptions use public channel URLs and anonymous requests by default. An
 explicitly authorized local session may be configured with YOUTUBE_COOKIE_FILE.
 Keep that file private (0600), readable by the service user, and outside the
 repository. Browser access is disabled by default. On macOS, explicit opt-in
-YOUTUBE_SESSION_BROWSER=chrome plus YOUTUBE_SESSION_PYTHON (the interpreter
-with yt_dlp) refreshes the private export before every poll. The installer
-supplies the installed helper path and preserves these settings on upgrades.
+YOUTUBE_SESSION_BROWSER=chrome plus YOUTUBE_COOKIE_FILE refreshes the private
+export before every poll. Gleam invokes the installed yt-dlp executable, filters
+the result to YouTube domains, and atomically publishes a private 0600 file.
+For a manual export from the checkout, run:
+    gleam run -m youtube_session_cli -- --browser chrome --output /private/path/cookies.txt
+The installer preserves the authorized browser and cookie path on upgrades.
 Failed refreshes preserve the previous export. Recoverable errors and partial
 failures retry after 5, 10, 20, 40 and then 60 minutes, with the retry deadline
 persisted across BEAM restarts. /health reports downloads and session status
@@ -180,9 +186,9 @@ directory (700) under the data root, since the service has no login home and
 ProtectHome hides /home. The unit explicitly uses umask 022 so new Plex
 content is readable without a shared login.
 
-Plex picks new episodes up on a library scan; the app does not call Plex. Polls
-update the library in place, so rescanning (or Plex's periodic scan) after a
-poll is enough.
+With PLEX_URL, PLEX_SECTION_ID and a valid local Plex credential configured,
+the app requests library refreshes after new media is available. Without that
+integration, scan manually or enable Plex's periodic library scanning.
 
 Installation Details:
 ---------------------
@@ -285,9 +291,9 @@ The service is configured with security hardening:
 - Only /var/lib/video-puller is writable
 - ytdl-sub must therefore be installed system-wide (not in a user's home)
 
-The web UI itself has no authentication or CSRF protection: bind it to
-localhost/LAN and put an authenticating reverse proxy in front of it before
-exposing it publicly.
+The web UI validates request hosts and origins and applies CSRF protection to
+changes. It has no user authentication: keep administrative access on localhost,
+or use an authenticating reverse proxy for remote access.
 
 Troubleshooting:
 ----------------
@@ -316,19 +322,22 @@ Troubleshooting:
 4. Plex shows nothing:
    - Confirm Plex can read the tree: sudo -u <plexuser> ls /var/lib/video-puller/library
    - Check the library dir modes (711 on the data root, 755 on library)
-   - Trigger a library scan after a poll; the app never refreshes Plex itself
+   - Check the configured Plex section and token; the app requests a library
+     refresh after new media is available
 
 Installer Regression Checks:
 ----------------------------
 From the project root, run:
   bash -n deploy/install.sh deploy/macos/install.sh deploy/uninstall.sh
-  python3 -m unittest discover -s deploy/tests -v
+  gleam test
 
-These tests use temporary directories and stub package-manager, build,
+The Gleam deployment tests use temporary directories and stub package-manager, build,
 privileged and service commands. They cover generated macOS plist escaping
 (including Bash 5.2), dependency checks, prebuilt upgrades, preserving an
 existing plist after validation failure, Linux copy/ownership ordering,
-fresh and existing database permissions, and runtime writable paths. They
+fresh and existing database permissions, and runtime writable paths. They also
+cover transactional activation, SQLite WAL backups, rollback after startup or
+Plex failures, exact-commit CI gating, and private YouTube-only cookie exports. They
 never install software, contact download sites, or start services; native
 macOS launchd and actual systemd startup still require platform validation.
 
@@ -340,5 +349,5 @@ backs up SQLite, preserves the existing plist and all its custom settings,
 verifies runtime and Plex streaming, and rolls back a failed activation.
 `just deploy-check` checks the existing installation without changing it.
 To opt into the local five-minute CI-gated trigger, run:
-    python3 deploy/macos/auto_redeploy.py --install
+    gleam run -m macos_updater_cli -- --install
 It waits for active subscription polls and never deploys PR builds.

@@ -2,6 +2,7 @@
 *.beam
 *.ez
 /build
+/dist/
 erl_crash.dump
 
 # Editor and IDE
@@ -15,8 +16,7 @@ erl_crash.dump
 # Dependencies
 /deps
 /_build
-__pycache__/
-*.py[cod]
+node_modules/
 
 # Environment
 .env

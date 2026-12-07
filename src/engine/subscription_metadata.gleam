@@ -3,7 +3,11 @@
 /// Keep these as preset fragments so the subscription generator can append
 /// them after the preset's defaults without replacing its artwork, chapters,
 /// thumbnails, or embedded video tags.
+import envoy
 import gleam/int
+import gleam/list
+import gleam/result
+import gleam/string
 
 /// Build a recent-upload date window. A zero or negative value leaves the
 /// preset unrestricted, which is how the full-history backfill is configured.
@@ -49,4 +53,28 @@ pub fn restricted_filter_block(skip_restricted: Bool) -> String {
       <> "      - \"availability !=? premium_only & availability !=? subscriber_only\"\n"
     False -> ""
   }
+}
+
+pub fn archive_shorts() -> Bool {
+  envoy.get("SUBSCRIPTION_SHORTS_ALL")
+  |> result.unwrap("")
+  |> string.trim
+  |> string.lowercase
+  |> fn(value) { list.contains(["true", "1", "yes", "on"], value) }
+}
+
+// A dedicated Shorts tab is authoritative. Mark its files without changing
+// their Plex episode title or the shared channel archive.
+const short_marker = " [YouTube Short]"
+
+pub fn shorts_overrides_block() -> String {
+  "    episode_file_name: \"s{season_number_padded}.e{episode_number_padded} - {file_title}"
+  <> short_marker
+  <> "\"\n"
+}
+
+pub fn is_archived_short(path: String) -> Bool {
+  list.any([".mp4", ".mkv", ".webm", ".mov"], fn(extension) {
+    string.ends_with(path, short_marker <> extension)
+  })
 }

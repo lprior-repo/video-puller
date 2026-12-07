@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "checked_utc": "2026-11-29",
+  "artifacts": {
+    "erlang": {
+      "version": "28.0.2",
+      "url": "https://github.com/erlang/otp/releases/download/OTP-28.0.2/otp_win64_28.0.2.zip",
+      "sha256": "f5b5422e7e7132c9c566cedb963ba24805d935f8b5096a88a4686be4a7437d49"
+    },
+    "ytdl_sub": {
+      "version": "2026.11.26",
+      "url": "https://github.com/jmbannon/ytdl-sub/releases/download/2026.11.26/ytdl-sub.exe",
+      "sha256": "76258c4f647b458c1df885eda0f23356ce0fbb08855a42692fc8843a5f8af801"
+    },
+    "yt_dlp": {
+      "version": "2026.11.23",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
+      "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c"
+    },
+    "deno": {
+      "version": "2.9.8",
+      "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip",
+      "sha256": "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
+    },
+    "ffmpeg": {
+      "version": "N-129351-gcf5dd2e0b9",
+      "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-28-21-46/ffmpeg-N-129351-gcf5dd2e0b9-win64-gpl.zip",
+      "sha256": "6e5031d62f96ffc27cd3939a832df3b7528f1e0871e0f27d66ad012a421049d1"
+    }
+  }
+}

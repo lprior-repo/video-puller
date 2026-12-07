@@ -1,7 +1,7 @@
-/// NFO sidecar file generator for Plex/Kodi compatibility
+/// Movie NFO sidecars for standalone downloads in Jellyfin/Kodi libraries.
 ///
 /// Generates .nfo XML files from yt-dlp .info.json metadata files.
-/// These sidecar files enable Plex and Kodi to properly display
+/// These sidecar files enable Jellyfin and Kodi to properly display
 /// video metadata in their libraries.
 import gleam/dynamic/decode
 import gleam/float
@@ -14,7 +14,7 @@ import gleam/string
 import simplifile
 
 /// Extended video metadata for NFO generation
-/// Contains all fields needed to generate a complete Plex/Kodi .nfo file
+/// Contains the metadata for a standalone movie NFO file.
 pub type NfoMetadata {
   NfoMetadata(
     title: String,
@@ -125,7 +125,8 @@ fn nfo_metadata_decoder() -> decode.Decoder(NfoMetadata) {
   ))
 }
 
-/// Generate Kodi/Plex compatible .nfo XML content
+/// Generate movie NFO XML. Subscription episode NFOs come from ytdl-sub's
+/// Jellyfin preset, which also writes the series and season metadata.
 pub fn generate_nfo_xml(metadata: NfoMetadata) -> String {
   let xml_header = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 

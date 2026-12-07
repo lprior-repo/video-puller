@@ -3,6 +3,7 @@
 /// Wraps the `ytdl-sub` subscription downloader so the application can pull
 /// public channel URLs on the application's own polling schedule, with
 /// conservative pacing and optional explicitly configured local session cookies.
+import domain/media_server
 import domain/subscription_types.{type DiscoveredVideo, DiscoveredVideo}
 import engine/download_history
 import engine/media_info
@@ -22,6 +23,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import infra/platform
 import simplifile
 
 /// A configured YouTube channel.
@@ -64,7 +66,18 @@ pub type PullSummary {
 
 /// Build the layout from environment configuration
 pub fn layout_from_env() -> Layout {
-  layout(get_env_string("DATA_DIR", default_data_dir))
+  let current = layout(get_env_string("DATA_DIR", default_data_dir))
+  Layout(
+    ..current,
+    library_dir: platform.absolute_path(get_env_string(
+      "LIBRARY_DIR",
+      current.library_dir,
+    )),
+    work_dir: platform.absolute_path(get_env_string(
+      "WORK_DIR",
+      current.work_dir,
+    )),
+  )
 }
 
 /// Build the layout for a given data root
@@ -73,7 +86,7 @@ pub fn layout_from_env() -> Layout {
 /// transaction log verbatim, and the parser depends on absolute directory
 /// lines, so a relative `DATA_DIR` must not leak into the generated config.
 pub fn layout(root: String) -> Layout {
-  let root = absolute_path(root)
+  let root = platform.absolute_path(root)
   let settings = subscription_settings.load()
   let ytdl_sub_dir = root <> "/ytdl-sub"
   Layout(
@@ -89,23 +102,6 @@ pub fn layout(root: String) -> Layout {
     workers: settings.workers,
     download_days: settings.days,
   )
-}
-
-/// Resolve a path against the working directory unless it is already absolute
-fn absolute_path(path: String) -> String {
-  case string.starts_with(path, "/") {
-    True -> path
-    False -> {
-      let path = case string.starts_with(path, "./") {
-        True -> string.drop_start(path, 2)
-        False -> path
-      }
-      case simplifile.current_directory() {
-        Ok(cwd) -> cwd <> "/" <> path
-        Error(_) -> path
-      }
-    }
-  }
 }
 
 /// Create the directories, config file and channel list the engine needs
@@ -601,6 +597,15 @@ fn write_subscription_files(
   |> result.map_error(fn(err) { "cannot save poll cursor: " <> file_error(err) })
 }
 
+/// Manifest for the independent Shorts pass over the same subscribed channels.
+pub fn shorts_subscriptions_file(layout: Layout) -> String {
+  layout.root <> "/ytdl-sub/subscriptions-shorts.yaml"
+}
+
+pub fn has_shorts_tab(channel: Channel) -> Bool {
+  is_channel_url(channel.url)
+}
+
 /// Prepare independent working directories while preserving shared channel archives.
 fn write_parallel_files(
   layout: Layout,
@@ -647,9 +652,18 @@ fn write_parallel_files(
           #("playlist_end", int.to_string(recent_videos)),
         ]),
       ))
+      use shorts <- result.try(write_shorts_job(
+        child,
+        channel,
+        directory,
+        snapshot,
+        serial,
+        archive_option,
+      ))
       Ok(#(
         job_manifest_line(child.config_file, full, snapshot, serial),
         job_manifest_line(child.config_file, recent, snapshot, serial),
+        shorts,
       ))
     }),
   )
@@ -660,11 +674,54 @@ fn write_parallel_files(
     )
     |> result.map_error(fn(_) { "Cannot write full-pass channel jobs" }),
   )
-  simplifile.write(
-    layout.recent_subscriptions_file <> ".jobs",
-    string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
+  use _ <- result.try(
+    simplifile.write(
+      layout.recent_subscriptions_file <> ".jobs",
+      string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
+    )
+    |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" }),
   )
-  |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" })
+  let shorts =
+    list.filter_map(manifests, fn(row) { option.to_result(row.2, Nil) })
+  simplifile.write(
+    shorts_subscriptions_file(layout) <> ".jobs",
+    string.join(shorts, "\n"),
+  )
+  |> result.map_error(fn(_) { "Cannot write Shorts channel jobs" })
+}
+
+fn write_shorts_job(
+  layout: Layout,
+  channel: Channel,
+  directory: String,
+  snapshot: String,
+  serial: Bool,
+  archive_option: List(#(String, String)),
+) -> Result(Option(String), String) {
+  case subscription_metadata.archive_shorts() && has_shorts_tab(channel) {
+    False -> Ok(None)
+    True -> {
+      let path = directory <> "/subscriptions-shorts.yaml"
+      let label = option.unwrap(channel.label, subscription_label(channel.url))
+      let source = Channel(Some(label), channel.url <> "/shorts")
+      use target <- result.try(media_server.from_env())
+      let options =
+        list.append(archive_option, [#("break_on_existing", "False")])
+      let config =
+        render_subscriptions(
+          Layout(..layout, download_days: 0),
+          [source],
+          options,
+          target,
+          subscription_metadata.shorts_overrides_block(),
+        )
+      use _ <- result.try(
+        simplifile.write(path, config)
+        |> result.map_error(fn(_) { "Cannot write Shorts subscription" }),
+      )
+      Ok(Some(job_manifest_line(layout.config_file, path, snapshot, serial)))
+    }
+  }
 }
 
 fn job_manifest_line(
@@ -734,16 +791,31 @@ fn write_subscription_file(
   channels: List(Channel),
   ytdl_options: List(#(String, String)),
 ) -> Result(Nil, String) {
-  simplifile.write(path, subscriptions_content(layout, channels, ytdl_options))
+  use target <- result.try(media_server.from_env())
+  simplifile.write(
+    path,
+    subscriptions_content(layout, channels, ytdl_options, target),
+  )
   |> result.map_error(fn(err) {
     "cannot write " <> path <> ": " <> file_error(err)
   })
 }
 
-fn subscriptions_content(
+pub fn subscriptions_content(
   layout: Layout,
   channels: List(Channel),
   ytdl_options: List(#(String, String)),
+  target: media_server.Target,
+) -> String {
+  render_subscriptions(layout, channels, ytdl_options, target, "")
+}
+
+fn render_subscriptions(
+  layout: Layout,
+  channels: List(Channel),
+  ytdl_options: List(#(String, String)),
+  target: media_server.Target,
+  extra_overrides: String,
 ) -> String {
   "__preset__:\n"
   <> "  overrides:\n"
@@ -755,6 +827,7 @@ fn subscriptions_content(
   // throttle protection's request pacing stays enabled.
   <> "    enable_resolution_assert: False\n"
   <> subscription_metadata.overrides_block()
+  <> extra_overrides
   <> subscription_metadata.preset_block(layout.download_days)
   <> subscription_metadata.restricted_filter_block(
     subscription_settings.load().skip_restricted,
@@ -764,7 +837,8 @@ fn subscriptions_content(
     youtube_request_options.from_env(),
   ))
   <> "\n"
-  <> "Plex TV Show by Date:\n"
+  <> media_server.preset(target)
+  <> ":\n"
   <> "  = YouTube:\n"
   <> list.fold(channels, "", fn(acc, channel) {
     let label = case channel.label {
@@ -1285,10 +1359,7 @@ fn parse_job_manifest_line(
 }
 
 fn executable_path(command: String) -> String {
-  case shell.run("which", [command]) {
-    Ok(result) if result.exit_code == 0 -> string.trim(result.stdout)
-    _ -> "/usr/bin/" <> command
-  }
+  platform.find_executable(command) |> result.unwrap(command)
 }
 
 fn run_single(
@@ -1310,15 +1381,20 @@ fn run_single(
     channel,
     phase_total,
   )
-  let archive_ready = case string.is_empty(snapshot_path), phase == "window" {
-    True, _ -> Ok(Nil)
-    False, True ->
+  let archive_ready = case snapshot_path, phase {
+    "", _ -> Ok(Nil)
+    _, "window" ->
       download_history.write_window_snapshot(
         data_root,
         snapshot_path,
         subscription_window.current_bounds(layout.download_days),
       )
-    False, False -> download_history.write_snapshot(data_root, snapshot_path)
+    _, "shorts" ->
+      download_history.write_window_snapshot(data_root, snapshot_path, #(
+        0,
+        subscription_window.current_bounds(0).1,
+      ))
+    _, _ -> download_history.write_snapshot(data_root, snapshot_path)
   }
   case archive_ready {
     Error(message) -> {
@@ -1372,8 +1448,15 @@ fn run_engine(
         |> list.drop(1)
         |> list.reverse
         |> string.join("/")
-      let _ = simplifile.write(directory <> "/download.log", output.stdout)
-      interpret_run_result(output.exit_code, output.stdout)
+      let log = case phase {
+        "shorts" -> "/download-shorts.log"
+        _ -> "/download.log"
+      }
+      let _ = simplifile.write(directory <> log, output.stdout)
+      case phase == "shorts" && is_missing_shorts_tab(output.stdout) {
+        True -> Ok(PullSummary(0, [], []))
+        False -> interpret_run_result(output.exit_code, output.stdout)
+      }
     }
     Error(shell.ExecutionError(message)) ->
       Error("execution error: " <> message)
@@ -1401,14 +1484,27 @@ fn run_engine(
   outcome
 }
 
+fn is_missing_shorts_tab(output: String) -> Bool {
+  let errors = parse_pull_output(output).errors
+  errors != []
+  && list.all(errors, fn(line) {
+    string.contains(line, "This channel does not have a shorts tab")
+  })
+}
+
 fn phase_name(layout: Layout, subscriptions_file: String) -> String {
-  case
-    subscriptions_file == layout.recent_subscriptions_file,
-    subscription_window.enabled(layout.download_days)
-  {
-    True, _ -> "recent"
-    False, True -> "window"
-    False, False -> "backfill"
+  case subscriptions_file {
+    path if path == layout.recent_subscriptions_file -> "recent"
+    path -> {
+      case
+        path == shorts_subscriptions_file(layout),
+        subscription_window.enabled(layout.download_days)
+      {
+        True, _ -> "shorts"
+        False, True -> "window"
+        False, False -> "backfill"
+      }
+    }
   }
 }
 
@@ -1513,6 +1609,7 @@ pub fn parse_pull_output(output: String) -> PullSummary {
   let #(files, _dir, _in_section) =
     list.fold(lines, #([], "", False), fn(acc, line) {
       let #(found, dir, in_section) = acc
+      let line = string.trim_end(line)
       let trimmed = string.trim_start(line)
       let indent = string.length(line) - string.length(trimmed)
 
@@ -1523,7 +1620,7 @@ pub fn parse_pull_output(output: String) -> PullSummary {
         CreatedFile(name) ->
           case dir {
             "" -> #(found, dir, True)
-            current -> #([current <> "/" <> name, ..found], dir, True)
+            current -> #([platform.join(current, name), ..found], dir, True)
           }
         LogIgnored -> #(found, dir, in_section)
       }
@@ -1570,8 +1667,9 @@ fn classify_log_line(
                     False ->
                       case in_section, indent {
                         True, 0 ->
-                          case string.starts_with(trimmed, "/") {
-                            True -> CreatedDirectory(trimmed)
+                          case is_absolute_log_path(trimmed) {
+                            True ->
+                              CreatedDirectory(platform.normalize_path(trimmed))
                             False -> LogIgnored
                           }
                         True, 2 ->
@@ -1588,6 +1686,18 @@ fn classify_log_line(
   }
 }
 
+fn is_absolute_log_path(path: String) -> Bool {
+  let path = platform.normalize_path(path)
+  string.starts_with(path, "/")
+  || case string.split(path, ":/") {
+    [drive, tail] ->
+      string.length(drive) == 1
+      && tail != ""
+      && string.contains("abcdefghijklmnopqrstuvwxyz", string.lowercase(drive))
+    _ -> False
+  }
+}
+
 /// The engine's transaction-log set headings, e.g. "Files modified:"
 fn is_file_set_heading(trimmed: String, indent: Int) -> Bool {
   indent == 0
@@ -1600,8 +1710,13 @@ pub fn to_discovered_video(
   library_dir: String,
   path: String,
 ) -> DiscoveredVideo {
-  let relative = case string.starts_with(path, library_dir) {
-    True -> string.drop_start(path, string.length(library_dir))
+  let path = platform.normalize_path(path)
+  let library_dir = platform.normalize_path(library_dir)
+  let prefix = library_dir <> "/"
+  let relative = case
+    string.starts_with(platform.path_key(path), platform.path_key(prefix))
+  {
+    True -> string.drop_start(path, string.length(prefix))
     False -> path
   }
   let relative = case string.starts_with(relative, "/") {
@@ -1715,11 +1830,15 @@ fn upload_date_timestamp(date: String) -> Option(Int) {
 
 /// Identity for a media file: the sidecar's id/channel_id when available
 fn metadata_cache_dir(library_dir: String) -> String {
-  case string.ends_with(library_dir, "/library") {
-    True -> string.drop_end(library_dir, string.length("/library"))
-    False -> library_dir
+  let root = case envoy.get("DATA_DIR") {
+    Ok(root) if root != "" -> platform.absolute_path(root)
+    _ ->
+      case string.ends_with(library_dir, "/library") {
+        True -> string.drop_end(library_dir, string.length("/library"))
+        False -> library_dir
+      }
   }
-  <> "/cache/video-metadata"
+  root <> "/cache/video-metadata"
 }
 
 /// Split "s2026.e091101 - Title" into title and upload timestamp

@@ -175,7 +175,12 @@ pub fn zero_day_window_disables_retention_test() {
 pub fn durable_history_is_written_before_expired_media_is_removed_test() {
   let root = "/tmp/test_library_retention_history"
   let _ = simplifile.delete_all([root])
-  let layout = ytdl_sub.Layout(..ytdl_sub.layout(root), download_days: 30)
+  let layout =
+    ytdl_sub.Layout(
+      ..ytdl_sub.layout(root <> "/private-state"),
+      library_dir: root <> "/media/library",
+      download_days: 30,
+    )
   let _ = simplifile.create_directory_all(parent_path(layout.channels_file))
   let _ =
     simplifile.write(
@@ -199,6 +204,8 @@ pub fn durable_history_is_written_before_expired_media_is_removed_test() {
   simplifile.is_file(media) |> should.equal(Ok(False))
   simplifile.read(layout.root <> "/ytdl-sub/download-history/archive.txt")
   |> should.equal(Ok("youtube a1b2c3d4e5F\n"))
+  simplifile.is_file(root <> "/media/ytdl-sub/download-history/archive.txt")
+  |> should.equal(Ok(False))
 }
 
 pub fn explicit_video_is_preserved_when_its_file_lives_in_regular_channel_test() {

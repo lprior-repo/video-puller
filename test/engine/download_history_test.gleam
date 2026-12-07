@@ -1,4 +1,5 @@
 import engine/download_history
+import envoy
 import gleam/list
 import gleam/string
 import gleeunit
@@ -70,6 +71,39 @@ pub fn invalid_ids_are_rejected_test() {
   let root = "/tmp/test_download_history_bad"
   let _ = simplifile.delete_all([root])
   download_history.remember(root, "not-a-video-id") |> should.be_error
+}
+
+pub fn relocated_live_and_retired_archives_enter_private_ledger_test() {
+  let root = "/tmp/test_download_history_relocated"
+  let data = root <> "/private-state"
+  let media = root <> "/media"
+  let _ = simplifile.delete_all([root])
+  let previous = envoy.get("LIBRARY_DIR")
+  let _ = envoy.set("LIBRARY_DIR", media <> "/YouTube")
+  simplifile.create_directory_all(media <> "/YouTube/Live") |> should.be_ok()
+  simplifile.create_directory_all(media <> "/retired-library/Old")
+  |> should.be_ok()
+  simplifile.write(
+    media <> "/YouTube/Live/.ytdl-sub-Live-download-archive.json",
+    "{\"abcde12345Z\":{\"extractor\":\"youtube\"}}",
+  )
+  |> should.be_ok()
+  simplifile.write(
+    media <> "/retired-library/Old/.ytdl-sub-Old-download-archive.json",
+    "{\"zzzzz12345Z\":{\"extractor\":\"youtube\"}}",
+  )
+  |> should.be_ok()
+  let refreshed = download_history.refresh(data)
+  case previous {
+    Ok(value) -> envoy.set("LIBRARY_DIR", value)
+    Error(_) -> envoy.unset("LIBRARY_DIR")
+  }
+  refreshed |> should.be_ok()
+  download_history.known_ids(data)
+  |> should.be_ok()
+  |> list.sort(by: string.compare)
+  |> should.equal(["abcde12345Z", "zzzzz12345Z"])
+  let _ = simplifile.delete_all([root])
 }
 
 pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {

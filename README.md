@@ -1,26 +1,55 @@
 # video_puller
 
-A Gleam project scaffold with comprehensive tooling for modern development workflows.
+A self-hosted YouTube download manager built with Gleam and Erlang/OTP. It uses
+ytdl-sub for channel subscriptions and yt-dlp for individual downloads, with
+durable download history and media-server integration.
 
-[![Package Version](https://img.shields.io/hexpm/v/video_puller)](https://hex.pm/packages/video_puller)
-[![Hex Docs](https://img.shields.io/badge/hex-docs-ffaff3)](https://hexdocs.pm/video_puller/)
+## Windows and Jellyfin
+
+Download **VideoPuller-Setup.exe** from the newest
+[Windows preview release](https://github.com/lprior-repo/video-puller/releases).
+Run it, choose your video folder, and finish setup. The installer includes the
+application and its download tools, and can run the bundled official Jellyfin
+installer. It preserves an existing registered Jellyfin installation.
+
+Open **Video Puller** from the Start menu. The small control window opens your
+dashboard, Jellyfin, and an editable copy of your subscriptions text file.
+The dashboard uses the existing subscription engine and saved channel list:
+add a channel, import a `.txt` file, or download your current list. Simple file
+imports add channels without removing existing subscriptions.
+
+**[Windows setup and Jellyfin walkthrough →](docs/WINDOWS.md)**
+
+The package targets Windows 11 x64 and needs no Docker, WSL, Python, Gleam or
+Erlang installation. The downloader UI stays on `127.0.0.1`; Jellyfin provides
+playback on your other devices. Startup at Windows sign-in is optional. New
+installs begin with an empty channel list, and watched-video deletion is off.
+
+The Windows workflow builds the real installer and tests the installed runtime,
+SQLite, process cleanup, upgrades, restart and state-preserving uninstall before
+publishing a preview release. Download coordination, macOS deployment policy,
+test scenarios and fixtures, and release publishing are written in Gleam.
+Windows packaging and desktop integration use PowerShell, C# and Inno Setup,
+with native bindings for operating-system operations.
+The source lives on the `windows-jellyfin` branch;
+existing Plex configurations remain the default for source installations.
 
 ## Features
 
-- 🎯 Idiomatic Gleam project structure
-- 🔧 Task runner with `just`
-- 🤖 Claude Code integration with custom slash commands
-- 📬 MCP (Model Context Protocol) server support
-- ✅ CI/CD ready with GitHub Actions
-- 📝 Comprehensive documentation
+- YouTube channel subscriptions and individual downloads.
+- Persistent download history and retry scheduling.
+- Jellyfin library metadata, with existing Plex support retained.
+- Browser controls for channels, subscriptions files, progress and settings.
+- Native Windows setup, a small desktop/tray app, and optional sign-in startup.
+- Separate media and private application state, with consistent state snapshots.
 
 ## Setup and Run
 
 ### Prerequisites
 
-Runtime (needed by both the dev run and a deployed instance):
+Runtime for source installations (the Windows installer bundles these):
 
-- Erlang/OTP >= 25 (tested on OTP 28)
+- Erlang/OTP 28.0.2, matching `mise.toml`
 - [`ytdl-sub`](https://github.com/jmbannon/ytdl-sub) — the subscription pull
   engine (`pipx install ytdl-sub`)
 - `yt-dlp` — single-video jobs, on-demand channel checks and channel-identity
@@ -30,12 +59,13 @@ Runtime (needed by both the dev run and a deployed instance):
 
 Development adds:
 
-- [Gleam](https://gleam.run/getting-started/installing/) >= 1.19
+- [Gleam](https://gleam.run/getting-started/installing/) 1.19.1 and rebar3,
+  matching `mise.toml`
 
 ### Get the code
 
 ```sh
-git clone https://github.com/lprior-repo/video-puller.git
+git clone --branch windows-jellyfin https://github.com/lprior-repo/video-puller.git
 cd video-puller
 just setup          # deps download + build (or: gleam deps download && gleam build)
 just ci             # format check + type check + tests
@@ -242,19 +272,11 @@ It updates paths only in the copied database, preserves completed-video IDs and
 scheduler settings, and invalidates generated downloader configs for regeneration.
 Rerunning it is safe. It refuses overlapping roots, symlinked roots or databases,
 and databases that identify the same physical file. Update the dedicated Plex
-library to the new `library` directory. On macOS, update the existing
-LaunchAgent and start it from the verified copy with:
-
-```sh
-python3 deploy/macos/relocate_launchagent.py \
-  --volume '/Volumes/Larger Drive' --data-dir '/Volumes/Larger Drive/YouTube' \
-  --backup '/Volumes/Larger Drive/local.video-puller.before-move.plist'
-```
-
-The backup path must be a new file. The command reads the mounted volume UUID,
-updates storage paths, and restores the prior plist if startup fails. It keeps
-the existing free-space reserve unless you pass `--reserve-gib`. Keep the
-source until file checksums and playback are verified.
+library and LaunchAgent to the verified destination. For an installation from
+before the native deployment tools, use the [guarded LaunchAgent relocation
+helper at the last compatible release](https://github.com/lprior-repo/video-puller/blob/6daba89523a231c31c459405b728e096841ca411/deploy/macos/relocate_launchagent.py).
+Keep the original copy until the file checksums and Plex playback have been
+verified.
 
 The LaunchAgent starts the Gleam shipment directly; no Python coordinator is
 needed (`ytdl-sub` itself retains its normal Python runtime).
@@ -266,9 +288,10 @@ needed (`ytdl-sub` itself retains its normal Python runtime).
 - macOS + Plex: `./deploy/macos/install.sh` — LaunchAgent, data in
   `${DATA_DIR:-$HOME/PlexMedia/YouTube}`
 
-Both installers install the runtime dependencies, drop the release in place and
-wire the service; `deploy/README.txt` has the long form (dependencies,
-permissions, logs, uninstall).
+Both installers build or copy the release and wire the service. The macOS
+installer installs its runtime dependencies; install the runtime and build
+prerequisites yourself before running the Linux installer. `deploy/README.txt`
+has the long form (dependencies, permissions, logs, uninstall).
 
 ## Development
 
@@ -431,7 +454,7 @@ upgrades to an existing configured Mac.
 For unattended deployment after successful `main` CI, explicitly opt in with:
 
 ```sh
-python3 deploy/macos/auto_redeploy.py --install
+gleam run -m macos_updater_cli -- --install
 ```
 
 The local `local.video-puller.updater` LaunchAgent checks every five minutes. A
@@ -456,17 +479,20 @@ cookie file private (mode 0600), outside the repository, and never upload it.
 Gleam schedules a bounded pool of channel workers,
 owns both polling passes, records downloads, and refreshes Plex.
 
-On macOS, the optional `deploy/macos/export_youtube_session.py` helper exports
-only YouTube-domain cookies from a browser you authorize. Run it with the Python
-interpreter from your `ytdl-sub` environment. The installer also copies it to
-`INSTALL_DIR/bin/export-youtube-session.py`. It accepts `--browser` (default:
-Chrome) and `--output`; the default destination is
+On macOS, the optional Gleam session command exports only YouTube-domain cookies
+from a browser you authorize, using the installed `yt-dlp` executable:
+
+```sh
+gleam run -m youtube_session_cli -- --browser chrome \
+  --output "$HOME/Library/Application Support/video-puller/auth/youtube.cookies.txt"
+```
+
+The command accepts `--browser` (`chrome`, `firefox`, or `safari`, default:
+`chrome`) and `--output`; the default destination is
 `~/Library/Application Support/video-puller/auth/youtube.cookies.txt`. The
 default is manual export. To authorize automatic refresh before every poll, set
-`YOUTUBE_SESSION_BROWSER=chrome` (or `firefox`/`safari`),
-`YOUTUBE_SESSION_PYTHON` to the Python interpreter that has `yt_dlp`, and
-`YOUTUBE_COOKIE_FILE` to the private export path. The installer supplies
-`YOUTUBE_SESSION_HELPER` pointing to the installed helper and preserves these
+`YOUTUBE_SESSION_BROWSER=chrome` (or `firefox`/`safari`) and
+`YOUTUBE_COOKIE_FILE` to the private export path. The installer preserves these
 settings on upgrades. An explicit empty browser setting disables refresh.
 Refresh has a 30-second deadline and atomically replaces the export only on
 success. A locked or inaccessible browser keeps the saved session available;
@@ -475,8 +501,9 @@ immediately before each channel so long polls do not reuse a rotated browser
 session throughout the batch. Concurrent workers retain one export per poll.
 Expired-cookie warnings count as recoverable failures, and authentication
 failures take priority over earlier unavailable/private-item errors. If no
-export exists, polling reports the local access failure and backs off. macOS browser permissions must cover the runtime
-interpreter. Account challenges can still require signing in locally; the
+export exists, polling reports the local access failure and backs off. macOS
+permissions must allow `yt-dlp` to read the selected browser. Account challenges
+can still require signing in locally; the
 service reports the failure and keeps retrying instead of silently stopping.
 
 By default each poll runs the engine twice over the same channel list: a **recent pass**
@@ -499,6 +526,14 @@ download history stays intact. Existing and retired media, unknown dates, and
 paths that cannot be verified safely remain deduplicated. Age retention and
 the configured free-space reserve still apply.
 
+Set `SUBSCRIPTION_SHORTS_ALL=true` to add a dedicated pass over each subscribed
+channel's Shorts tab. This pass downloads the full available Shorts history,
+shares the existing show's archive, and keeps those Shorts beyond the ordinary
+video age limit. Both passes share the configured poll budget and storage
+reserve. Plex also receives source episode titles, full descriptions and upload
+dates when those fields are supplied. Local artwork, files and caption tracks
+remain managed by the media preset.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `DATA_DIR` | Root for the engine layout and the download library | `./data` | No |
@@ -509,8 +544,6 @@ the configured free-space reserve still apply.
 | `SUBSCRIPTION_WORKERS` | Simultaneous channel workers, configurable from 1 to 16 in the UI | `1` | No |
 | `YOUTUBE_COOKIE_FILE` | Private local YouTube session file | Unset (anonymous) | No |
 | `YOUTUBE_SESSION_BROWSER` | Explicit opt-in to refresh local browser cookies before polling | Unset (disabled) | No |
-| `YOUTUBE_SESSION_PYTHON` | Python interpreter containing yt_dlp, required for automatic refresh | Unset | No |
-| `YOUTUBE_SESSION_HELPER` | Local export helper path | Set by macOS installer | No |
 | `CHANNEL_TIMEOUT_MINUTES` | Per-channel deadline, clamped to 1–60 minutes | `10` | No |
 | `SUBSCRIPTION_BACKFILL` | Run the historical pass after recent uploads | `true` | No |
 | `SUBSCRIPTION_COMPLETE_WINDOW` | Keep watched episodes and retry missing media within a positive upload window | `false` | No |
@@ -669,9 +702,9 @@ pipx, deno, `yt-dlp`), installs `ytdl-sub`, installs the release into
 
 ### Security note
 
-The web UI binds to localhost and ships without authentication or CSRF
-protection of its own: keep it on localhost or a trusted LAN, and put an
-authenticating reverse proxy in front of it before exposing it publicly.
+The web UI binds to localhost, validates request hosts and origins, and applies
+CSRF protection to changes. It has no user authentication. Keep administrative
+access on localhost, or use an authenticating reverse proxy for remote access.
 
 ### Example Configuration
 
@@ -695,10 +728,13 @@ export MAX_FILESIZE=500M
 
 ### System Requirements
 
-Before deploying to production, ensure the following requirements are met:
+For source deployments, install the following dependencies. The Windows Setup
+installer bundles its runtime and download tools.
 
-- **Gleam**: Version 1.0.0 or higher
-- **Erlang/OTP**: Version 24 or higher (included in release build)
+- **Build tools**: Gleam 1.19.1 and rebar3 from `mise.toml`; needed to build,
+  not to run an exported shipment
+- **Erlang/OTP**: 28.0.2 from `mise.toml`; install it separately for an ordinary
+  Erlang shipment
 - **yt-dlp**: Latest version installed and accessible in PATH
   ```bash
   # Install yt-dlp
@@ -733,7 +769,8 @@ Before deploying to production, ensure the following requirements are met:
 just release
 
 # The release will be in build/erlang-shipment/
-# This includes the Erlang runtime - no external dependencies needed
+# The shipment contains the application's BEAM files and dependencies.
+# It uses separately installed Erlang/OTP and download tools.
 ```
 
 #### 2. Configuration

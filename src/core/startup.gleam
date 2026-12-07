@@ -17,9 +17,9 @@ import gleam/int
 import gleam/io
 import gleam/list
 import gleam/result
-import gleam/string
 import infra/db.{type Db, type DbError}
 import infra/migrator
+import infra/platform
 import infra/plex
 import infra/repo
 import simplifile
@@ -62,7 +62,7 @@ pub fn initialize() -> Result(Db, DbError) {
 
   // Get database path from environment or use default
   let db_path = case envoy.get("DB_PATH") {
-    Ok(path) -> path
+    Ok(path) -> platform.normalize_path(path)
     Error(_) -> "./data/video_eater.db"
   }
 
@@ -83,7 +83,7 @@ pub fn initialize() -> Result(Db, DbError) {
   io.println("✅ Migrations complete")
 
   // Prepare the ytdl-sub engine layout (config, channel list, folders)
-  setup_ytdl_sub()
+  use _ <- result.try(setup_ytdl_sub() |> result.map_error(db.ConnectionError))
 
   // Merge a dropped Google Takeout subscriptions.csv into channels.txt
   let layout = ytdl_sub.layout_from_env()
@@ -124,7 +124,7 @@ pub fn initialize() -> Result(Db, DbError) {
 
 /// Create the directory that will hold the database file
 fn ensure_database_directory(db_path: String) -> Nil {
-  let directory = database_directory(db_path)
+  let directory = platform.dirname(db_path)
 
   case simplifile.create_directory_all(directory) {
     Ok(_) -> Nil
@@ -132,43 +132,20 @@ fn ensure_database_directory(db_path: String) -> Nil {
   }
 }
 
-/// Directory portion of a database path, "." when the path has none
-fn database_directory(path: String) -> String {
-  let parts =
-    path
-    |> string.split("/")
-    |> list.reverse
-    |> list.drop(1)
-    |> list.reverse
-
-  case string.join(parts, "/") {
-    "" ->
-      case string.starts_with(path, "/") {
-        True -> "/"
-        False -> "."
-      }
-    directory -> directory
-  }
-}
-
 /// Prepare the ytdl-sub engine directories, config and channel list
-fn setup_ytdl_sub() -> Nil {
+fn setup_ytdl_sub() -> Result(Nil, String) {
   io.println("🎬 Preparing ytdl-sub engine layout...")
 
   let layout = ytdl_sub.layout_from_env()
 
-  case ytdl_sub.ensure_layout(layout) {
-    Ok(_) ->
-      io.println(
-        "✅ ytdl-sub ready | channels: "
-        <> layout.channels_file
-        <> " | library: "
-        <> layout.library_dir,
-      )
-    Error(err) -> io.println("⚠ ytdl-sub layout setup failed: " <> err)
-  }
-
-  Nil
+  use _ <- result.try(ytdl_sub.ensure_layout(layout))
+  io.println(
+    "✅ ytdl-sub ready | channels: "
+    <> layout.channels_file
+    <> " | library: "
+    <> layout.library_dir,
+  )
+  Ok(Nil)
 }
 
 /// Report the library files recorded from an earlier interrupted poll

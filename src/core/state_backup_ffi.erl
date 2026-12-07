@@ -10,8 +10,8 @@ day_key(Seconds) ->
     iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Year, Month, Day])).
 
 prepare(DataRoot0, BackupRoot0, Day0) ->
-    DataRoot = filename:absname(binary_to_list(DataRoot0)),
-    BackupRoot = filename:absname(binary_to_list(BackupRoot0)),
+    DataRoot = filename:absname(unicode:characters_to_list(DataRoot0)),
+    BackupRoot = filename:absname(unicode:characters_to_list(BackupRoot0)),
     Day = binary_to_list(Day0),
     case outside(DataRoot, BackupRoot) of
         false -> {error, <<"backup directory must be outside data directory">>};
@@ -28,7 +28,7 @@ prepare_snapshot(Root, Day) ->
         {{ok, #file_info{type = directory}}, _} ->
             case marker(Final, "complete") of
                 true -> case sync_published_root(Root) of
-                    {ok, nil} -> {ok, {false, <<>>, list_to_binary(Final)}};
+                    {ok, nil} -> {ok, {false, <<>>, unicode:characters_to_binary(Final)}};
                     Error -> Error
                 end;
                 false -> {error, <<"snapshot destination already exists">>}
@@ -47,7 +47,7 @@ make_stage(Stage, Final) ->
         ok ->
             case file:change_mode(Stage, 8#700) of
                 ok -> case write_marker(Stage, "staging") of
-                ok -> {ok, {true, list_to_binary(Stage), list_to_binary(Final)}};
+                ok -> {ok, {true, unicode:characters_to_binary(Stage), unicode:characters_to_binary(Final)}};
                 Error -> _ = file:del_dir(Stage), Error
                 end;
                 {error, Why} -> _ = file:del_dir(Stage), {error, reason(Why)}
@@ -56,13 +56,13 @@ make_stage(Stage, Final) ->
     end.
 
 publish(Stage0, Final0) ->
-    Stage = binary_to_list(Stage0),
-    Final = binary_to_list(Final0),
+    Stage = unicode:characters_to_list(Stage0),
+    Final = unicode:characters_to_list(Final0),
     case {marker(Stage, "staging"), file:read_link_info(Final)} of
         {true, {error, enoent}} ->
             case write_marker(Stage, "complete") of
                 ok -> case sync_directory(Stage) of
-                    {ok, nil} -> case file:rename(Stage, Final) of
+                    {ok, nil} -> case video_puller_platform_ffi:publish_directory(Stage, Final) of
                         ok -> sync_published_root(filename:dirname(Final));
                         {error, Why} -> {error, reason(Why)}
                     end;
@@ -74,13 +74,7 @@ publish(Stage0, Final0) ->
     end.
 
 sync_directory(Path) ->
-    case file:open(Path, [read, raw, directory]) of
-        {ok, Directory} ->
-            Result = file:sync(Directory),
-            _ = file:close(Directory),
-            case Result of ok -> {ok, nil}; {error, Why} -> {error, reason(Why)} end;
-        {error, Why} -> {error, reason(Why)}
-    end.
+    as_gleam_result(video_puller_platform_ffi:sync_directory(Path)).
 
 sync_published_root(Root) ->
     case sync_directory(Root) of
@@ -89,8 +83,8 @@ sync_published_root(Root) ->
     end.
 
 copy_file(Source0, Dest0) ->
-    Source = binary_to_list(Source0),
-    Dest = binary_to_list(Dest0),
+    Source = unicode:characters_to_list(Source0),
+    Dest = unicode:characters_to_list(Dest0),
     case file:read_link_info(Source) of
         {error, enoent} -> {ok, false};
         {ok, #file_info{type = regular}} ->
@@ -110,20 +104,14 @@ copy_file(Source0, Dest0) ->
     end.
 
 sync_file(Path0) ->
-    Path = binary_to_list(Path0),
+    Path = unicode:characters_to_list(Path0),
     case file:change_mode(Path, 8#600) of
-      ok -> case file:open(Path, [read, raw, binary]) of
-        {ok, Io} ->
-            Result = file:sync(Io),
-            _ = file:close(Io),
-            case Result of ok -> {ok, nil}; {error, Why} -> {error, reason(Why)} end;
-        {error, Why} -> {error, reason(Why)}
-      end;
+      ok -> as_gleam_result(video_puller_platform_ffi:sync_file(Path));
       {error, Why} -> {error, reason(Why)}
     end.
 
 abort(Stage0) ->
-    Stage = binary_to_list(Stage0),
+    Stage = unicode:characters_to_list(Stage0),
     case filename:extension(Stage) =:= ".partial" andalso
             (marker(Stage, "staging") orelse marker(Stage, "complete")) of
         true -> as_gleam_result(remove_owned(Stage));
@@ -131,7 +119,7 @@ abort(Stage0) ->
     end.
 
 prune(Root0) ->
-    Root = binary_to_list(Root0),
+    Root = unicode:characters_to_list(Root0),
     case file:list_dir(Root) of
         {ok, Names} ->
             Snapshots = lists:sort([{Name, filename:join(Root, Name)} || Name <- Names,
@@ -171,7 +159,10 @@ delete_known(Path, [Name | Rest]) ->
 write_marker(Path, Value) ->
     Marker = filename:join(Path, ?MARKER),
     case file:write_file(Marker, list_to_binary(Value ++ "\n"), [raw, binary, sync]) of
-        ok -> file:change_mode(Marker, 8#600);
+        ok -> case file:change_mode(Marker, 8#600) of
+            ok -> video_puller_platform_ffi:sync_file(Marker);
+            Error -> Error
+        end;
         Error -> Error
     end.
 
@@ -202,8 +193,10 @@ safe_components([Part | Rest], Built, Create) ->
     end.
 
 outside(DataRoot, BackupRoot) ->
-    Prefix = case lists:last(DataRoot) of $/ -> DataRoot; _ -> DataRoot ++ "/" end,
-    BackupRoot =/= DataRoot andalso not lists:prefix(Prefix, BackupRoot).
+    DataKey = unicode:characters_to_list(video_puller_platform_ffi:path_key(DataRoot)),
+    BackupKey = unicode:characters_to_list(video_puller_platform_ffi:path_key(BackupRoot)),
+    Prefix = case lists:last(DataKey) of $/ -> DataKey; _ -> DataKey ++ "/" end,
+    BackupKey =/= DataKey andalso not lists:prefix(Prefix, BackupKey).
 
 check_known(Path) ->
     case file:list_dir(Path) of

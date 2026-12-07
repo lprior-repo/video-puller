@@ -1,0 +1,2 @@
+# Add only channels you choose, one per line. Example:
+# My Channel = https://www.youtube.com/@YourChannel

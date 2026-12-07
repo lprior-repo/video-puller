@@ -1,5 +1,6 @@
 /// Parse authoritative YouTube channel lists and stage them as desired state.
 import engine/ytdl_sub
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -8,6 +9,63 @@ import simplifile
 
 pub type ImportSummary {
   ImportSummary(added: Int, removed: List(ytdl_sub.Channel), found: Int)
+}
+
+pub const subscription_file_max_bytes = 262_144
+
+/// A safe starter never subscribes someone to an example channel by accident.
+pub fn subscription_file_template() -> String {
+  "# My YouTube subscriptions\n"
+  <> "# Add one public YouTube channel, playlist, or video per line.\n"
+  <> "# Use a full URL, or a name followed by = and the URL.\n"
+  <> "# Example: My favourite channel = https://www.youtube.com/@channel\n"
+  <> "# Blank lines and lines starting with # are ignored.\n"
+  <> "# Save this file as UTF-8, then choose Import subscriptions.txt in Video Puller.\n"
+  <> "# Import adds to your existing channels; it never removes them.\n\n"
+}
+
+/// Strictly validate a user-created text file before adding any subscriptions.
+/// Unlike pasted YouTube-page imports, an invalid row cannot be skipped.
+pub fn parse_subscription_file(
+  content: String,
+) -> Result(List(ytdl_sub.Channel), String) {
+  case string.byte_size(content) > subscription_file_max_bytes {
+    True -> Error("Use a text file smaller than 256 KiB.")
+    False -> {
+      let content = case string.starts_with(content, "\u{feff}") {
+        True -> string.drop_start(content, 1)
+        False -> content
+      }
+      use channels <- result.try(
+        content
+        |> string.split("\n")
+        |> list.index_map(fn(line, index) { #(string.trim(line), index + 1) })
+        |> list.try_fold([], fn(channels, row) {
+          let #(line, number) = row
+          case string.is_empty(line) || string.starts_with(line, "#") {
+            True -> Ok(channels)
+            False ->
+              case parse_supported_channel_line(line) {
+                Some(channel) -> Ok([channel, ..channels])
+                None ->
+                  Error(
+                    "Line "
+                    <> int.to_string(number)
+                    <> " is not a YouTube URL. Use https://www.youtube.com/@channel or Name = https://www.youtube.com/@channel. No channels were imported.",
+                  )
+              }
+          }
+        }),
+      )
+      case channels {
+        [] ->
+          Error(
+            "This file has no channels yet. Add a YouTube URL on a new line without #, save the file, then import it again.",
+          )
+        _ -> Ok(channels |> list.reverse |> dedupe_channels)
+      }
+    }
+  }
 }
 
 /// Read an authoritative channel list from `path` and persist its desired state.
@@ -38,6 +96,15 @@ pub fn reconcile_content(
   content: String,
   channels_file: String,
 ) -> Result(ImportSummary, String) {
+  with_channel_lock(channels_file, fn() {
+    reconcile_content_locked(content, channels_file)
+  })
+}
+
+fn reconcile_content_locked(
+  content: String,
+  channels_file: String,
+) -> Result(ImportSummary, String) {
   let requested = parse_channels(content)
   case requested {
     [] -> Error("no YouTube channels found in the supplied text")
@@ -62,6 +129,10 @@ pub fn reconcile_content(
 /// Apply the persisted desired list. A missing desired file is a no-op, which
 /// keeps existing installations from losing their seeded channel list.
 pub fn sync_desired(channels_file: String) -> Result(ImportSummary, String) {
+  with_channel_lock(channels_file, fn() { sync_desired_locked(channels_file) })
+}
+
+fn sync_desired_locked(channels_file: String) -> Result(ImportSummary, String) {
   let path = desired_path(channels_file)
   case simplifile.is_file(path) {
     Ok(False) -> Ok(ImportSummary(added: 0, removed: [], found: 0))
@@ -136,9 +207,40 @@ pub fn add_desired_channel(
   add_desired_channels([channel], channels_file)
 }
 
+/// Read the saved desired list for the UI, including additions that the worker
+/// has not applied yet. Invalid persisted rows remain an error, never an empty
+/// or partially parsed list.
+pub fn read_desired_channels(
+  channels_file: String,
+) -> Result(List(ytdl_sub.Channel), String) {
+  let desired = desired_path(channels_file)
+  use has_desired <- result.try(
+    simplifile.is_file(desired)
+    |> result.map_error(fn(_) {
+      "cannot check desired channel file " <> desired
+    }),
+  )
+  use content <- result.try(read_first_existing(desired, channels_file))
+  use channels <- result.try(parse_persisted_channels(content))
+  case has_desired, channels {
+    True, [] ->
+      Error("desired channel file contains no channels; active list unchanged")
+    _, _ -> Ok(channels)
+  }
+}
+
 /// Add channels in one atomic desired-state update; used by other additive
 /// import sources such as Google Takeout.
 pub fn add_desired_channels(
+  channels: List(ytdl_sub.Channel),
+  channels_file: String,
+) -> Result(ImportSummary, String) {
+  with_channel_lock(channels_file, fn() {
+    add_desired_channels_locked(channels, channels_file)
+  })
+}
+
+fn add_desired_channels_locked(
   channels: List(ytdl_sub.Channel),
   channels_file: String,
 ) -> Result(ImportSummary, String) {
@@ -254,7 +356,7 @@ fn preserve_existing_labels(
   |> dedupe_channels
 }
 
-fn render_channels(channels: List(ytdl_sub.Channel)) -> String {
+pub fn render_channels(channels: List(ytdl_sub.Channel)) -> String {
   channels
   |> list.map(fn(channel) {
     case channel.label {
@@ -424,3 +526,9 @@ fn write_atomic(path: String, content: String) -> Result(Nil, String) {
     "cannot atomically replace channels file " <> path
   })
 }
+
+@external(erlang, "channel_import_ffi", "with_lock")
+fn with_channel_lock(
+  channels_file: String,
+  action: fn() -> Result(a, String),
+) -> Result(a, String)

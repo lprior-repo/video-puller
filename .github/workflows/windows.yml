@@ -1,0 +1,185 @@
+name: Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-jellyfin]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: mise.toml
+          version-type: strict
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore pinned dependency downloads
+        id: download_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/vp-download-cache
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/*dependencies.lock.json') }}
+      - name: Build native Windows shipment and pinned runtime
+        id: build
+        shell: powershell
+        run: |
+          .\deploy\windows\build.ps1 -OutputDirectory "$env:RUNNER_TEMP\vp-dist" -DownloadCache "$env:RUNNER_TEMP\vp-download-cache"
+      - name: Build one-file Setup.exe with official Jellyfin installer
+        id: setup_build
+        shell: powershell
+        run: .\deploy\windows\build-setup.ps1 -PackageDirectory "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64" -OutputDirectory "$env:RUNNER_TEMP\vp-dist" -DownloadCache "$env:RUNNER_TEMP\vp-download-cache"
+      - name: Save verified dependency downloads
+        uses: actions/cache/save@v4
+        if: ${{ steps.setup_build.outcome == 'success' && steps.download_cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/vp-download-cache
+          key: windows-x64-pinned-${{ hashFiles('deploy/windows/*dependencies.lock.json') }}
+      - name: Gleam packaging and release tests
+        id: input_tests
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          gleam format --check src test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gleam run -m acceptance/windows/manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gleam run -m tooling/windows_release_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare native adapters for Gleam acceptance tests
+        id: test_drivers
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'vp-acceptance'
+          [IO.Directory]::CreateDirectory($cache) | Out-Null
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $probe = Join-Path $cache 'NativeProbe.exe'
+          $sources = @('test\acceptance\support\NativeProbe.cs', 'test\acceptance\support\GleamFixtureHost.cs') | ForEach-Object { (Resolve-Path $_).Path }
+          & $csc /nologo /optimize+ /target:exe /reference:System.Web.Extensions.dll /reference:System.Drawing.dll "/out:$probe" $sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $otp = (& erl -noshell -eval 'io:put_chars(code:root_dir()), halt().' | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stdio = Join-Path $cache 'acceptance_stdio'
+          $source = (Resolve-Path test/acceptance/support/stdio.c).Path
+          Push-Location $cache
+          try { & cl /nologo /LD /MD /O2 "/I$otp\usr\include" $source /link "/OUT:$stdio.dll" }
+          finally { Pop-Location }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $paths = @(Get-ChildItem build/dev/erlang -Directory | ForEach-Object { Join-Path $_.FullName 'ebin' } | Where-Object { Test-Path $_ })
+          @(
+            "VP_ACCEPTANCE_NATIVE_PROBE=$probe"
+            "VP_ACCEPTANCE_STDIO_NIF=$stdio"
+            "VP_ACCEPTANCE_ERL=$((Get-Command erl).Source)"
+            "VP_ACCEPTANCE_BEAM_PATHS=$($paths -join [IO.Path]::PathSeparator)"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Native process isolation and cancellation tests
+        id: process_tests
+        if: ${{ always() && !cancelled() && steps.test_drivers.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_PROCESS_HELPER = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64\tools\vp-process.exe"
+          gleam run -m acceptance/windows/process
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install, launch, persist, restart, and uninstall real package
+        id: runtime_tests
+        if: ${{ always() && !cancelled() && steps.test_drivers.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          gleam run -m acceptance/windows/runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Desktop launcher lifecycle and first-run popup
+        id: desktop_tests
+        if: ${{ always() && !cancelled() && steps.test_drivers.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          $env:VIDEO_PULLER_DESKTOP_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-desktop-captures"
+          gleam run -m acceptance/windows/desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Setup wizard, running upgrade, Jellyfin launch, and preserving uninstall
+        id: setup_tests
+        if: ${{ always() && !cancelled() && steps.setup_build.outcome == 'success' && steps.test_drivers.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:VIDEO_PULLER_WINDOWS_SETUP = "$env:RUNNER_TEMP\vp-dist\VideoPuller-Setup.exe"
+          $env:VIDEO_PULLER_SETUP_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-setup-captures"
+          gleam run -m acceptance/windows/setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: First-run dashboard in real Microsoft Edge
+        id: ui_tests
+        if: ${{ always() && !cancelled() && steps.test_drivers.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
+          npm ci --prefix test/acceptance/browser/driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VIDEO_PULLER_WINDOWS_PACKAGE = "$env:RUNNER_TEMP\vp-dist\video-puller-windows-x64"
+          $env:VIDEO_PULLER_UI_CAPTURE_DIR = "$env:RUNNER_TEMP\vp-ui-screenshots"
+          gleam run -m acceptance/browser/suite
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload setup and desktop screenshots
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-screenshots
+          path: |
+            ${{ runner.temp }}/vp-desktop-captures/**/*.png
+            ${{ runner.temp }}/vp-desktop-captures/**/*.json
+            ${{ runner.temp }}/vp-desktop-captures/**/*.log
+            ${{ runner.temp }}/vp-setup-captures/**/*.png
+            ${{ runner.temp }}/vp-setup-captures/**/*.json
+            ${{ runner.temp }}/vp-setup-captures/**/*.log
+            ${{ runner.temp }}/vp-ui-screenshots/**/*.png
+            ${{ runner.temp }}/vp-ui-screenshots/**/*.log
+          if-no-files-found: ignore
+      - name: Publish verified Setup artifact
+        if: ${{ success() && steps.input_tests.outcome == 'success' && steps.process_tests.outcome == 'success' && steps.runtime_tests.outcome == 'success' && steps.desktop_tests.outcome == 'success' && steps.setup_tests.outcome == 'success' && steps.ui_tests.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-puller-setup-windows-x64
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/vp-dist/VideoPuller-Setup.exe
+            ${{ runner.temp }}/vp-dist/VideoPuller-Setup.exe.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: windows
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/windows-jellyfin' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: mise.toml
+          version-type: strict
+      - uses: actions/download-artifact@v4
+        with:
+          name: video-puller-setup-windows-x64
+          path: verified-setup
+      - name: Publish immutable Windows preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+        run: gleam run -m windows_publish_cli -- verified-setup

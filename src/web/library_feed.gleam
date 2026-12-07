@@ -5,6 +5,7 @@ import engine/ytdl_sub
 import gleam/dict
 import gleam/list
 import gleam/option.{None, Some}
+import infra/platform
 import infra/plex
 import web/templates.{type FeedCard, FeedCard}
 
@@ -29,7 +30,7 @@ pub fn cards(
   list.map(videos, fn(video) {
     case dict.get(metadata, video.video_id) {
       Ok(#(path, info)) -> {
-        let page = case dict.get(index, path) {
+        let page = case dict.get(index, platform.path_key(path)) {
           Ok(key) -> plex.video_page_url(key)
           Error(_) -> None
         }

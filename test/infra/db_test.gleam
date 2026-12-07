@@ -9,6 +9,53 @@ import infra/db
 import simplifile
 import sqlight
 
+pub fn accented_directory_and_database_filename_roundtrip_test() {
+  unicode_database_roundtrip("Québec")
+}
+
+pub fn cjk_directory_and_database_filename_roundtrip_test() {
+  unicode_database_roundtrip("漢字")
+}
+
+fn unicode_database_roundtrip(label: String) {
+  let directory = "/tmp/video_puller_db_utf8_" <> label
+  let filename = "database " <> label <> ".sqlite"
+  let path = directory <> "/" <> filename
+  simplifile.create_directory_all(directory) |> should.be_ok()
+  remove_database(path)
+  let conn = db.init_db(path) |> should.be_ok()
+  db.exec_raw(conn, "CREATE TABLE unicode_probe (value TEXT NOT NULL)")
+  |> should.be_ok()
+  sqlight.query(
+    "INSERT INTO unicode_probe VALUES (?)",
+    conn,
+    [sqlight.text("Québec / 漢字 / ☃")],
+    decode.string,
+  )
+  |> should.be_ok()
+  db.close(conn) |> should.be_ok()
+
+  // Check the actual filesystem name, then reopen the same database and prove
+  // that the saved row survived. No transliteration or alternate path is used.
+  simplifile.is_file(path) |> should.equal(Ok(True))
+  simplifile.read_directory(directory)
+  |> should.be_ok()
+  |> list.all(fn(name) {
+    list.contains([filename, filename <> "-wal", filename <> "-shm"], name)
+  })
+  |> should.be_true()
+  let reopened = db.init_db(path) |> should.be_ok()
+  sqlight.query(
+    "SELECT value FROM unicode_probe",
+    reopened,
+    [],
+    decode.at([0], decode.string),
+  )
+  |> should.equal(Ok(["Québec / 漢字 / ☃"]))
+  db.close(reopened) |> should.be_ok()
+  simplifile.delete(directory) |> should.be_ok()
+}
+
 pub fn native_sqlite_serialized_mode_handles_concurrent_actor_writes_test() {
   let path = "/tmp/test_db_concurrent_actors.db"
   remove_database(path)

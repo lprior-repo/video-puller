@@ -5,6 +5,7 @@
 /// imported during refresh so prior downloads remain known across relabels.
 import engine/media_info
 import engine/subscription_window
+import envoy
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
@@ -13,6 +14,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set
 import gleam/string
+import infra/platform
 import simplifile
 
 /// Record a successfully completed YouTube video before its media is removed.
@@ -39,13 +41,10 @@ fn refresh_with_window(
   use _ <- result.try(ensure_cache(data_root))
   use lines <- result.try(read_archive_ffi(data_root))
   use known <- result.try(parse_ids(lines))
-  use live <- result.try(walk_mappings(data_root <> "/library", 0, bounds))
-  use retired <- result.try(walk_mappings(
-    data_root <> "/retired-library",
-    0,
-    None,
-  ))
-  let media = completed_media_ids(data_root <> "/library", data_root)
+  let #(library, retired_library) = library_roots(data_root)
+  use live <- result.try(walk_mappings(library, 0, bounds))
+  use retired <- result.try(walk_mappings(retired_library, 0, None))
+  let media = completed_media_ids(library, data_root)
   let all_ids =
     list.unique(
       list.flatten([
@@ -78,10 +77,7 @@ fn refresh_with_window(
         })
         |> list.append(list.map(retired, pair_id))
         |> list.append(media)
-        |> list.append(completed_media_ids(
-          data_root <> "/retired-library",
-          data_root,
-        ))
+        |> list.append(completed_media_ids(retired_library, data_root))
         |> set.from_list
       Ok(#(all_ids, set.difference(recoverable, protected)))
     }
@@ -315,6 +311,14 @@ fn completed_media_ids(library_dir: String, data_root: String) -> List(String) {
   |> list.unique
 }
 
+fn library_roots(data_root: String) -> #(String, String) {
+  let library = case envoy.get("LIBRARY_DIR") {
+    Ok(path) if path != "" -> platform.absolute_path(path)
+    _ -> data_root <> "/library"
+  }
+  #(library, platform.join(platform.dirname(library), "retired-library"))
+}
+
 fn walk_media(directory: String, depth: Int) -> List(String) {
   case depth > 8 || not_real_directory(directory) {
     True -> []
@@ -361,17 +365,7 @@ fn ensure_cache(data_root: String) -> Result(Nil, String) {
 }
 
 fn ensure_parent(path: String) -> Result(Nil, String) {
-  let parent =
-    string.split(path, "/")
-    |> list.reverse
-    |> list.drop(1)
-    |> list.reverse
-    |> string.join("/")
-  let parent = case string.starts_with(path, "/") {
-    True -> "/" <> parent
-    False -> parent
-  }
-  simplifile.create_directory_all(parent)
+  simplifile.create_directory_all(platform.dirname(path))
   |> result.map_error(fn(_) { "cannot create archive snapshot directory" })
 }
 

@@ -1,6 +1,6 @@
 /// Refresh an explicitly enabled local browser session before polling.
 /// The existing private export survives browser locks and refresh failures.
-import engine/shell
+import deployment/youtube_session as browser_session
 import envoy
 import gleam/dynamic/decode
 import gleam/io
@@ -15,21 +15,13 @@ pub fn refresh() -> Result(Nil, String) {
     "" -> Ok(Nil)
     _ -> {
       let file = setting("YOUTUBE_COOKIE_FILE")
-      let python = setting("YOUTUBE_SESSION_PYTHON")
-      let helper = setting("YOUTUBE_SESSION_HELPER")
       let exists = simplifile.is_file(file) |> result.unwrap(False)
       let execute = fn() {
-        case file == "" || python == "" || helper == "" {
+        case file == "" {
           True -> Error("automatic session refresh configuration is incomplete")
           False ->
-            case
-              shell.run_with_timeout(
-                python,
-                [helper, "--browser", browser, "--output", file],
-                30_000,
-              )
-            {
-              Ok(output) if output.exit_code == 0 -> Ok(Nil)
+            case browser_session.export(file, browser) {
+              Ok(_) -> Ok(Nil)
               _ -> Error("local browser session refresh failed")
             }
         }
