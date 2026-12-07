@@ -526,6 +526,14 @@ download history stays intact. Existing and retired media, unknown dates, and
 paths that cannot be verified safely remain deduplicated. Age retention and
 the configured free-space reserve still apply.
 
+Set `SUBSCRIPTION_SHORTS_ALL=true` to add a dedicated pass over each subscribed
+channel's Shorts tab. This pass downloads the full available Shorts history,
+shares the existing show's archive, and keeps those Shorts beyond the ordinary
+video age limit. Both passes share the configured poll budget and storage
+reserve. Plex also receives source episode titles, full descriptions and upload
+dates when those fields are supplied. Local artwork, files and caption tracks
+remain managed by the media preset.
+
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `DATA_DIR` | Root for the engine layout and the download library | `./data` | No |

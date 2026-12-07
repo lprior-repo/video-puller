@@ -10,6 +10,7 @@ import domain/subscription_types.{
 }
 import engine/channel_import
 import engine/recovery_store
+import engine/subscription_metadata
 import engine/subscription_recovery
 import engine/subscription_window
 import engine/takeout
@@ -532,10 +533,50 @@ fn run_pull_worker(
         ytdl_sub.write_subscriptions_with_budget(layout, channels, remaining)
         |> result.map_error(fn(err) { "subscriptions: " <> err }),
       )
-      case complete_window {
+      let uploads = case complete_window {
         True -> run_complete_window(layout, deadline, db)
         False -> run_poll_phases(layout, deadline, db)
       }
+      case
+        subscription_metadata.archive_shorts()
+        && list.any(channels, ytdl_sub.has_shorts_tab)
+      {
+        True -> run_shorts_pass(layout, deadline, db, uploads)
+        False -> uploads
+      }
+    }
+  }
+}
+
+fn run_shorts_pass(
+  layout: ytdl_sub.Layout,
+  deadline: Int,
+  db: Db,
+  uploads: Result(ytdl_sub.PullSummary, String),
+) -> Result(ytdl_sub.PullSummary, String) {
+  let errors = case uploads {
+    Ok(summary) -> summary.errors
+    Error(message) -> [message]
+  }
+  case subscription_recovery.blocks_remaining_jobs(errors) {
+    True -> uploads
+    False -> {
+      let shorts = {
+        use remaining <- result.try(remaining_poll_time(deadline))
+        io.println(
+          "Poll Shorts archive: up to "
+          <> int.to_string(remaining / 60_000)
+          <> " min",
+        )
+        ytdl_sub.run_pull_with_progress(
+          layout,
+          ytdl_sub.shorts_subscriptions_file(layout),
+          remaining,
+          fn(_) { update_library_progress(db, layout.library_dir) },
+        )
+      }
+      log_pass("Shorts archive", shorts)
+      ytdl_sub.merge_summaries(uploads, label_pass("Shorts archive", shorts))
     }
   }
 }

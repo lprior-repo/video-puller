@@ -49,3 +49,17 @@ pub fn restricted_filter_passes_missing_availability_metadata_test() {
   let disabled = subscription_metadata.restricted_filter_block(False)
   disabled |> should.equal("")
 }
+
+pub fn shorts_archive_markers_match_media_and_leave_plex_title_unchanged_test() {
+  subscription_metadata.shorts_overrides_block()
+  |> string.contains("[YouTube Short]")
+  |> should.be_true()
+  subscription_metadata.is_archived_short(
+    "/Season 2025/episode [YouTube Short].mp4",
+  )
+  |> should.be_true()
+  subscription_metadata.is_archived_short(
+    "/Season 2025/episode [YouTube Short].info.json",
+  )
+  |> should.be_false()
+}

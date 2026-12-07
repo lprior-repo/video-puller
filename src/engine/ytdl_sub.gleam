@@ -597,6 +597,15 @@ fn write_subscription_files(
   |> result.map_error(fn(err) { "cannot save poll cursor: " <> file_error(err) })
 }
 
+/// Manifest for the independent Shorts pass over the same subscribed channels.
+pub fn shorts_subscriptions_file(layout: Layout) -> String {
+  layout.root <> "/ytdl-sub/subscriptions-shorts.yaml"
+}
+
+pub fn has_shorts_tab(channel: Channel) -> Bool {
+  is_channel_url(channel.url)
+}
+
 /// Prepare independent working directories while preserving shared channel archives.
 fn write_parallel_files(
   layout: Layout,
@@ -643,9 +652,18 @@ fn write_parallel_files(
           #("playlist_end", int.to_string(recent_videos)),
         ]),
       ))
+      use shorts <- result.try(write_shorts_job(
+        child,
+        channel,
+        directory,
+        snapshot,
+        serial,
+        archive_option,
+      ))
       Ok(#(
         job_manifest_line(child.config_file, full, snapshot, serial),
         job_manifest_line(child.config_file, recent, snapshot, serial),
+        shorts,
       ))
     }),
   )
@@ -656,11 +674,54 @@ fn write_parallel_files(
     )
     |> result.map_error(fn(_) { "Cannot write full-pass channel jobs" }),
   )
-  simplifile.write(
-    layout.recent_subscriptions_file <> ".jobs",
-    string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
+  use _ <- result.try(
+    simplifile.write(
+      layout.recent_subscriptions_file <> ".jobs",
+      string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
+    )
+    |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" }),
   )
-  |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" })
+  let shorts =
+    list.filter_map(manifests, fn(row) { option.to_result(row.2, Nil) })
+  simplifile.write(
+    shorts_subscriptions_file(layout) <> ".jobs",
+    string.join(shorts, "\n"),
+  )
+  |> result.map_error(fn(_) { "Cannot write Shorts channel jobs" })
+}
+
+fn write_shorts_job(
+  layout: Layout,
+  channel: Channel,
+  directory: String,
+  snapshot: String,
+  serial: Bool,
+  archive_option: List(#(String, String)),
+) -> Result(Option(String), String) {
+  case subscription_metadata.archive_shorts() && has_shorts_tab(channel) {
+    False -> Ok(None)
+    True -> {
+      let path = directory <> "/subscriptions-shorts.yaml"
+      let label = option.unwrap(channel.label, subscription_label(channel.url))
+      let source = Channel(Some(label), channel.url <> "/shorts")
+      use target <- result.try(media_server.from_env())
+      let options =
+        list.append(archive_option, [#("break_on_existing", "False")])
+      let config =
+        render_subscriptions(
+          Layout(..layout, download_days: 0),
+          [source],
+          options,
+          target,
+          subscription_metadata.shorts_overrides_block(),
+        )
+      use _ <- result.try(
+        simplifile.write(path, config)
+        |> result.map_error(fn(_) { "Cannot write Shorts subscription" }),
+      )
+      Ok(Some(job_manifest_line(layout.config_file, path, snapshot, serial)))
+    }
+  }
 }
 
 fn job_manifest_line(
@@ -746,6 +807,16 @@ pub fn subscriptions_content(
   ytdl_options: List(#(String, String)),
   target: media_server.Target,
 ) -> String {
+  render_subscriptions(layout, channels, ytdl_options, target, "")
+}
+
+fn render_subscriptions(
+  layout: Layout,
+  channels: List(Channel),
+  ytdl_options: List(#(String, String)),
+  target: media_server.Target,
+  extra_overrides: String,
+) -> String {
   "__preset__:\n"
   <> "  overrides:\n"
   <> "    tv_show_directory: \""
@@ -756,6 +827,7 @@ pub fn subscriptions_content(
   // throttle protection's request pacing stays enabled.
   <> "    enable_resolution_assert: False\n"
   <> subscription_metadata.overrides_block()
+  <> extra_overrides
   <> subscription_metadata.preset_block(layout.download_days)
   <> subscription_metadata.restricted_filter_block(
     subscription_settings.load().skip_restricted,
@@ -1309,15 +1381,20 @@ fn run_single(
     channel,
     phase_total,
   )
-  let archive_ready = case string.is_empty(snapshot_path), phase == "window" {
-    True, _ -> Ok(Nil)
-    False, True ->
+  let archive_ready = case snapshot_path, phase {
+    "", _ -> Ok(Nil)
+    _, "window" ->
       download_history.write_window_snapshot(
         data_root,
         snapshot_path,
         subscription_window.current_bounds(layout.download_days),
       )
-    False, False -> download_history.write_snapshot(data_root, snapshot_path)
+    _, "shorts" ->
+      download_history.write_window_snapshot(data_root, snapshot_path, #(
+        0,
+        subscription_window.current_bounds(0).1,
+      ))
+    _, _ -> download_history.write_snapshot(data_root, snapshot_path)
   }
   case archive_ready {
     Error(message) -> {
@@ -1371,8 +1448,15 @@ fn run_engine(
         |> list.drop(1)
         |> list.reverse
         |> string.join("/")
-      let _ = simplifile.write(directory <> "/download.log", output.stdout)
-      interpret_run_result(output.exit_code, output.stdout)
+      let log = case phase {
+        "shorts" -> "/download-shorts.log"
+        _ -> "/download.log"
+      }
+      let _ = simplifile.write(directory <> log, output.stdout)
+      case phase == "shorts" && is_missing_shorts_tab(output.stdout) {
+        True -> Ok(PullSummary(0, [], []))
+        False -> interpret_run_result(output.exit_code, output.stdout)
+      }
     }
     Error(shell.ExecutionError(message)) ->
       Error("execution error: " <> message)
@@ -1400,14 +1484,27 @@ fn run_engine(
   outcome
 }
 
+fn is_missing_shorts_tab(output: String) -> Bool {
+  let errors = parse_pull_output(output).errors
+  errors != []
+  && list.all(errors, fn(line) {
+    string.contains(line, "This channel does not have a shorts tab")
+  })
+}
+
 fn phase_name(layout: Layout, subscriptions_file: String) -> String {
-  case
-    subscriptions_file == layout.recent_subscriptions_file,
-    subscription_window.enabled(layout.download_days)
-  {
-    True, _ -> "recent"
-    False, True -> "window"
-    False, False -> "backfill"
+  case subscriptions_file {
+    path if path == layout.recent_subscriptions_file -> "recent"
+    path -> {
+      case
+        path == shorts_subscriptions_file(layout),
+        subscription_window.enabled(layout.download_days)
+      {
+        True, _ -> "shorts"
+        False, True -> "window"
+        False, False -> "backfill"
+      }
+    }
   }
 }
 

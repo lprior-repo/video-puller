@@ -2,7 +2,7 @@
 
 -include_lib("xmerl/include/xmerl.hrl").
 
--export([refresh_library/0, refresh_library_result/1, reserve_scan_gate_at/4, library_videos/0, library_videos_result/0, watched_videos_result/0, cleanup_protected_paths_result/0, managed_section_inventory_result/0, empty_section_trash_result/0, reserve_trash_gate_at/4, parse_managed_section/2, parse_section_paths/1, update_title/2, parse_videos/1, parse_watched_paths/1, parse_active_paths/1, parse_partial_watched_paths/1]).
+-export([refresh_library/0, refresh_library_result/1, reserve_scan_gate_at/4, library_videos/0, library_videos_result/0, library_episode_fields_result/0, watched_videos_result/0, cleanup_protected_paths_result/0, managed_section_inventory_result/0, empty_section_trash_result/0, reserve_trash_gate_at/4, parse_managed_section/2, parse_section_paths/1, update_metadata/2, parse_videos/1, parse_watched_paths/1, parse_active_paths/1, parse_partial_watched_paths/1]).
 
 -define(DEFAULT_BASE_URL, "http://127.0.0.1:32400").
 -define(DEFAULT_SECTION_ID, "").
@@ -59,10 +59,16 @@ library_videos() ->
     end.
 
 library_videos_result() ->
+    library_rows(fun parse_videos/1).
+
+library_episode_fields_result() ->
+    library_rows(fun parse_episode_fields/1).
+
+library_rows(Parser) ->
     with_token(fun(Token) ->
         Url = base_url() ++ "/library/sections/" ++ section_id() ++ "/all?type=4&X-Plex-Container-Size=100000&X-Plex-Token=" ++ quote(Token),
         case request(get, Url) of
-            {ok, Body} -> {ok, parse_videos(Body)};
+            {ok, Body} -> {ok, Parser(Body)};
             _ -> {error, <<"local Plex server unavailable">>}
         end
     end, {error, <<"Plex credentials or library section unavailable">>}).
@@ -260,11 +266,14 @@ video_part_paths(Video) ->
 section_key(SectionId) when is_binary(SectionId) -> binary_to_list(SectionId);
 section_key(SectionId) -> SectionId.
 
-update_title(RatingKey, Title) ->
+update_metadata(RatingKey, Fields) ->
     with_token(fun(Token) ->
-        Url = base_url() ++ "/library/metadata/" ++ binary_to_list(RatingKey) ++
-            "?title=" ++ quote(unicode:characters_to_list(Title)) ++
-            "&title.locked=1&X-Plex-Token=" ++ quote(Token),
+        Query = lists:append([
+            ["&", Field, "=", quote(unicode:characters_to_list(Value)), "&", Field, ".locked=1"]
+            || {Key, Value} <- Fields, Field <- [binary_to_list(Key)]
+        ]),
+        Url = base_url() ++ "/library/metadata/" ++ quote(binary_to_list(RatingKey)) ++
+            "?X-Plex-Token=" ++ quote(Token) ++ lists:flatten(Query),
         _ = request(put, Url),
         ok
     end),
@@ -302,6 +311,9 @@ request(Method, Url) ->
     end.
 
 parse_videos(Body) ->
+    [{Key, Path, Title} || {Key, Path, Title, _, _} <- parse_episode_fields(Body)].
+
+parse_episode_fields(Body) ->
     try
         %% xmerl_scan expects UTF-8 bytes and decodes them into Unicode
         %% character lists for attribute values.
@@ -439,7 +451,9 @@ to_video_rows(Videos) ->
                 {true, {
                     unicode:characters_to_binary(Key),
                     unicode:characters_to_binary(Path),
-                    unicode:characters_to_binary(Title)
+                    unicode:characters_to_binary(Title),
+                    unicode:characters_to_binary(maps:get("summary", Attrs, "")),
+                    unicode:characters_to_binary(maps:get("originallyAvailableAt", Attrs, ""))
                 }}
         end
     end, Videos).

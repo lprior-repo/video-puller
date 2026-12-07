@@ -1,3 +1,4 @@
+import engine/media_info
 import envoy
 import gleam/option.{None, Some}
 import gleeunit
@@ -155,4 +156,36 @@ pub fn section_paths_parser_requires_each_video_part_path_test() {
     "<MediaContainer size=\"1\" totalSize=\"1\" offset=\"0\"><Video ratingKey=\"1\"><Media><Part file=\"/Volumes/YouTube SSD/YouTube/library/Artist/one.mp4\"/><Part/></Media></Video></MediaContainer>",
   )
   |> should.be_error
+}
+
+pub fn episode_metadata_sync_sends_only_valid_changed_source_fields_test() {
+  let source =
+    media_info.Metadata(
+      id: None,
+      channel_id: None,
+      title: Some("Exact title"),
+      channel: None,
+      upload_date: Some("20260907"),
+      duration: None,
+      thumbnail: None,
+      webpage_url: None,
+      description: Some("Full description\nSecond line"),
+      view_count: None,
+    )
+  plex.episode_updates(source, "Exact title", "Truncated", "2026-12-05")
+  |> should.equal([
+    #("summary", "Full description\nSecond line"),
+    #("originallyAvailableAt", "2026-09-07"),
+  ])
+  plex.episode_updates(
+    media_info.Metadata(
+      ..source,
+      upload_date: Some("not a date"),
+      description: None,
+    ),
+    "Exact title",
+    "Keep it",
+    "2026-12-05",
+  )
+  |> should.equal([])
 }

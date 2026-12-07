@@ -17,10 +17,14 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/time/timestamp
 import infra/jellyfin
 import infra/platform
 import infra/plex_scan_policy
 import simplifile
+
+type EpisodeRow =
+  #(String, String, String, String, String)
 
 /// Ask the configured local Plex server to refresh its video library section.
 pub fn refresh_library() -> Nil {
@@ -175,7 +179,7 @@ fn index_path() -> String {
   root <> "/cache/" <> name
 }
 
-fn cache_video_keys(videos: List(#(String, String, String))) -> Nil {
+fn cache_video_keys(videos: List(EpisodeRow)) -> Nil {
   let root = envoy.get("DATA_DIR") |> result.unwrap("./data")
   let directory = root <> "/cache"
   let path = index_path()
@@ -201,10 +205,7 @@ fn cache_video_keys(videos: List(#(String, String, String))) -> Nil {
   }
 }
 
-fn enrich_video_titles(
-  library_dir: String,
-  videos: List(#(String, String, String)),
-) -> Nil {
+fn enrich_video_titles(library_dir: String, videos: List(EpisodeRow)) -> Nil {
   case media_server.from_env() {
     Ok(media_server.Plex) -> enrich_plex_video_titles(library_dir, videos)
     _ -> Nil
@@ -213,43 +214,72 @@ fn enrich_video_titles(
 
 fn enrich_plex_video_titles(
   library_dir: String,
-  videos: List(#(String, String, String)),
+  videos: List(EpisodeRow),
 ) -> Nil {
-  let prefix = case string.ends_with(library_dir, "/") {
-    True -> library_dir
-    False -> library_dir <> "/"
+  let prefix = platform.path_key(library_dir)
+  let prefix = case string.ends_with(prefix, "/") {
+    True -> prefix
+    False -> prefix <> "/"
   }
   let cache_dir =
-    library_dir
-    |> string.split("/")
-    |> list.reverse
-    |> list.drop(1)
-    |> list.reverse
-    |> string.join("/")
-    |> fn(parent) { parent <> "/cache/video-metadata" }
+    platform.join(platform.dirname(library_dir), "cache/video-metadata")
   list.each(videos, fn(video) {
-    let #(rating_key, path, plex_title) = video
-    case string.starts_with(path, prefix), title_from_sidecar(path, cache_dir) {
-      True, Some(title) if title != plex_title ->
-        plex_update_title(rating_key, title)
-      _, _ -> Nil
+    let #(rating_key, path, title, summary, date) = video
+    // Plex serves other libraries too. Only enrich media below this managed root.
+    case string.starts_with(platform.path_key(path), prefix) {
+      False -> Nil
+      True ->
+        case media_info.read(path, cache_dir) {
+          None -> Nil
+          Some(metadata) ->
+            case episode_updates(metadata, title, summary, date) {
+              [] -> Nil
+              fields -> plex_update_metadata(rating_key, fields)
+            }
+        }
     }
   })
-  Nil
 }
 
-fn title_from_sidecar(media_path: String, cache_dir: String) -> Option(String) {
-  case media_info.read(media_path, cache_dir) {
-    Some(metadata) ->
-      case metadata.title {
-        Some(title) ->
-          case string.trim(title) {
-            "" -> None
-            title -> Some(title)
-          }
-        None -> None
+pub fn episode_updates(
+  metadata: media_info.Metadata,
+  title: String,
+  summary: String,
+  date: String,
+) -> List(#(String, String)) {
+  [
+    #("title", metadata.title, title),
+    #("summary", metadata.description, summary),
+    #("originallyAvailableAt", plex_date(metadata.upload_date), date),
+  ]
+  |> list.filter_map(fn(field) {
+    case field.1 {
+      Some(value) -> {
+        let value = string.trim(value)
+        case value != "" && value != string.trim(field.2) {
+          True -> Ok(#(field.0, value))
+          False -> Error(Nil)
+        }
       }
-    None -> None
+      None -> Error(Nil)
+    }
+  })
+}
+
+fn plex_date(upload_date: Option(String)) -> Option(String) {
+  use raw <- option.then(upload_date)
+  let date = case string.length(raw) {
+    8 ->
+      string.slice(raw, 0, 4)
+      <> "-"
+      <> string.slice(raw, 4, 2)
+      <> "-"
+      <> string.slice(raw, 6, 2)
+    _ -> raw
+  }
+  case timestamp.parse_rfc3339(date <> "T00:00:00Z") {
+    Ok(_) -> Some(date)
+    Error(_) -> None
   }
 }
 
@@ -383,13 +413,12 @@ fn integration_configured() -> Bool {
   }
 }
 
-fn current_library_videos_result() -> Result(
-  List(#(String, String, String)),
-  String,
-) {
+fn current_library_videos_result() -> Result(List(EpisodeRow), String) {
   case media_server.from_env() {
     Ok(media_server.Plex) -> plex_library_videos_result()
-    Ok(media_server.Jellyfin) -> jellyfin.library_videos_result()
+    Ok(media_server.Jellyfin) ->
+      jellyfin.library_videos_result()
+      |> result.map(list.map(_, fn(row) { #(row.0, row.1, row.2, "", "") }))
     Error(message) -> Error(message)
   }
 }
@@ -424,11 +453,8 @@ pub fn parse_partial_watched_paths_xml(
 @external(erlang, "plex_ffi", "refresh_library_result")
 fn plex_refresh_library_result(cooldown_ms: Int) -> Result(Nil, String)
 
-@external(erlang, "plex_ffi", "library_videos_result")
-fn plex_library_videos_result() -> Result(
-  List(#(String, String, String)),
-  String,
-)
+@external(erlang, "plex_ffi", "library_episode_fields_result")
+fn plex_library_videos_result() -> Result(List(EpisodeRow), String)
 
 @external(erlang, "plex_ffi", "managed_section_inventory_result")
 fn plex_managed_section_inventory_result() -> Result(
@@ -448,8 +474,11 @@ fn plex_cleanup_protected_paths_result() -> Result(
   String,
 )
 
-@external(erlang, "plex_ffi", "update_title")
-fn plex_update_title(rating_key: String, title: String) -> Nil
+@external(erlang, "plex_ffi", "update_metadata")
+fn plex_update_metadata(
+  rating_key: String,
+  fields: List(#(String, String)),
+) -> Nil
 
 @external(erlang, "plex_ffi", "parse_videos")
 fn plex_parse_videos(xml: String) -> List(#(String, String, String))

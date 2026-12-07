@@ -202,6 +202,23 @@ pub fn remove_expired_videos(
   channel_names: List(String),
   cutoff: Int,
 ) -> Result(Nil, DbError) {
+  remove_expired(conn, channel_names, cutoff, "")
+}
+
+pub fn remove_expired_pending_videos(
+  conn: Db,
+  channel_names: List(String),
+  cutoff: Int,
+) -> Result(Nil, DbError) {
+  remove_expired(conn, channel_names, cutoff, " AND downloaded = 0")
+}
+
+fn remove_expired(
+  conn: Db,
+  channel_names: List(String),
+  cutoff: Int,
+  condition: String,
+) -> Result(Nil, DbError) {
   case channel_names {
     [] -> Ok(Nil)
     _ ->
@@ -211,7 +228,8 @@ pub fn remove_expired_videos(
           <> int.to_string(cutoff)
           <> " AND channel_name IN ("
           <> string.join(list.map(channel_names, escape_string), ", ")
-          <> ")",
+          <> ")"
+          <> condition,
       )
   }
 }
