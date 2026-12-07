@@ -1,4 +1,5 @@
 import engine/download_history
+import engine/playback_history
 import envoy
 import gleam/list
 import gleam/string
@@ -124,6 +125,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
   let symlink = "symlink0001"
   let legacy = "legacy00001"
   let known_only = "ledger00001"
+  let played = "played00001"
   let cut = 1_767_225_600
   let bounds = #(cut, cut + 30 * 86_400)
   let file = fn(name) { "Season 2026/" <> name <> ".mp4" }
@@ -132,6 +134,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
   write_map(live, [
     episode_mapping(present, date, file("present")),
     episode_mapping(recoverable, date, file("missing")),
+    episode_mapping(played, date, file("fully watched and removed")),
     episode_mapping(old, "2025-12-31", file("old")),
     episode_mapping(future, "2026-02-01", file("future")),
     episode_mapping(duplicate, date, file("missing duplicate")),
@@ -149,6 +152,10 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
   simplifile.create_symlink("missing-target", live <> "/" <> file("symlink"))
   |> should.be_ok
   download_history.remember(root, known_only) |> should.be_ok
+  playback_history.record(root, played, cut) |> should.be_ok
+  playback_history.record(root, played, cut + 10) |> should.be_ok
+  playback_history.count_since(root, cut) |> should.equal(Ok(1))
+  playback_history.count_since(root, cut + 1) |> should.equal(Ok(0))
 
   let snapshot = root <> "/window.txt"
   simplifile.write(snapshot <> ".backup", "youtube " <> recoverable <> "\n")
@@ -172,6 +179,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
       symlink,
       legacy,
       known_only,
+      played,
     ],
     fn(id) {
       string.contains(written, "youtube " <> id <> "\n") |> should.be_true

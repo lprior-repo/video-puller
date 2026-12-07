@@ -4,6 +4,7 @@
 /// ytdl-sub's own per-show mapping archives are preserved separately and are
 /// imported during refresh so prior downloads remain known across relabels.
 import engine/media_info
+import engine/playback_history
 import engine/subscription_window
 import envoy
 import gleam/dict
@@ -117,6 +118,8 @@ pub fn write_window_snapshot(
     Some(bounds),
   ))
   use known <- result.try(known_ids(data_root))
+  use watched <- result.try(playback_history.completed_set(data_root))
+  let recoverable = set.difference(recoverable, watched)
   let contents =
     known
     |> list.filter(fn(id) { !set.contains(recoverable, id) })

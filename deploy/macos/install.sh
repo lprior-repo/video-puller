@@ -232,6 +232,10 @@ cat > "$TEMP_PLIST" <<PLIST
     <string>$(xml_escape "$PLEX_SECTION_ID")</string>
     <key>PLEX_MANAGED_TRASH_CLEANUP</key>
     <string>$(xml_escape "$PLEX_MANAGED_TRASH_CLEANUP")</string>
+    <key>PLEX_PLAYBACK_ACCOUNT_ID</key>
+    <string>$(xml_escape "${PLEX_PLAYBACK_ACCOUNT_ID:-}")</string>
+    <key>MEDIA_RECOVERY_DAYS</key>
+    <string>$(xml_escape "${MEDIA_RECOVERY_DAYS:-}")</string>
     <key>PLEX_MACHINE_ID</key>
     <string>$(xml_escape "$PLEX_MACHINE_ID")</string>
     <key>OUTPUT_DIR</key>

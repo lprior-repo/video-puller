@@ -2,15 +2,18 @@
 /// Removed shows are moved on the same disk, retaining their download archive;
 /// adding the show again restores it without downloading the same files twice.
 import core/library_retention
+import core/media_recovery
 import core/plex_scan_exclusion
 import core/pressure_retention
 import core/storage_guard
 import core/watched_retention
+import domain/media_server
 import engine/channel_import
 import engine/download_history
 import engine/subscription_metadata
 import engine/subscription_window
 import engine/ytdl_sub
+import envoy
 import gleam/io
 import gleam/list
 import gleam/option.{None, Some}
@@ -38,23 +41,51 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
           layout.channel_ids_file,
           layout.library_dir,
         )
-      use _ <- result.try(reconcile_library_folders(layout.library_dir, labels))
+      let now = system_time(Second)
+      use _ <- result.try(reconcile_with_policy(
+        layout.library_dir,
+        labels,
+        fn(show) {
+          case media_server.from_env(), envoy.get("PLEX_SECTION_ID") {
+            Ok(media_server.Plex), Ok(section) if section != "" ->
+              case plex.active_files() {
+                Ok(paths) ->
+                  !list.any(paths, fn(path) {
+                    string.starts_with(
+                      platform.path_key(path),
+                      platform.path_key(show) <> "/",
+                    )
+                  })
+                Error(_) -> False
+              }
+            _, _ -> True
+          }
+        },
+        now,
+      ))
       // Seed durable IDs before any watched or age cleanup removes metadata.
       use _ <- result.try(download_history.refresh(layout.root))
       use _ <- result.try(
         subscription_repo.remove_inactive_channels(db, labels)
         |> result.map_error(fn(_) { "cannot reconcile channel records" }),
       )
-      use pruned <- result.try(library_retention.prune(
-        layout,
-        system_time(Second),
-      ))
-      case
-        subscription_window.enabled(layout.download_days)
-        || subscription_metadata.archive_shorts()
-      {
-        True -> Nil
-        False -> clean_watched(layout)
+      use pruned <- result.try(library_retention.prune(layout, now))
+      case envoy.get("PLEX_PLAYBACK_ACCOUNT_ID") {
+        Ok(value) if value != "" ->
+          log_watched(watched_retention.reconcile_observed(layout, now))
+        _ ->
+          case
+            subscription_window.enabled(layout.download_days)
+            || subscription_metadata.archive_shorts()
+          {
+            True -> Nil
+            False -> clean_watched(layout)
+          }
+      }
+      case media_recovery.purge(layout.root, layout.library_dir, now) {
+        Ok(_) -> Nil
+        Error(error) ->
+          io.println("Media recovery cleanup will retry: " <> error)
       }
       use evicted <- result.try(pressure_retention.cleanup(layout))
       case evicted {
@@ -107,11 +138,17 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
 }
 
 fn clean_watched(layout: ytdl_sub.Layout) -> Nil {
-  case
+  log_watched(
     watched_retention.cleanup(layout, fn(id) {
       download_history.remember(layout.root, id)
-    })
-  {
+    }),
+  )
+}
+
+fn log_watched(
+  outcome: Result(watched_retention.WatchedSummary, String),
+) -> Nil {
+  case outcome {
     Ok(watched) ->
       case watched.deleted_ids {
         [] -> Nil
@@ -145,11 +182,29 @@ pub fn reconcile_library_folders(
   library: String,
   desired_labels: List(String),
 ) -> Result(Nil, String) {
+  reconcile_with_policy(
+    library,
+    desired_labels,
+    fn(_) { True },
+    system_time(Second),
+  )
+}
+
+fn reconcile_with_policy(
+  library: String,
+  desired_labels: List(String),
+  can_retire: fn(String) -> Bool,
+  now: Int,
+) -> Result(Nil, String) {
   let library = platform.absolute_path(library)
   case desired_labels {
     [] -> Error("refusing to reconcile an empty channel list")
     _ -> {
       let retired = platform.join(platform.dirname(library), "retired-library")
+      use _ <- result.try(case simplifile.is_symlink(retired) {
+        Ok(False) | Error(simplifile.Enoent) -> Ok(Nil)
+        _ -> Error("Unsafe retired channel library")
+      })
       use _ <- result.try(
         simplifile.create_directory_all(retired)
         |> result.map_error(fn(_) { "cannot create retired library" }),
@@ -171,8 +226,15 @@ pub fn reconcile_library_folders(
         case
           !list.contains(desired_labels, label)
           && managed_show(library <> "/" <> label)
+          && can_retire(library <> "/" <> label)
         {
-          True -> move_show(library, retired, label, "Retired")
+          True -> {
+            use _ <- result.try(media_recovery.mark(
+              library <> "/" <> label,
+              now,
+            ))
+            move_show(library, retired, label, "Retired")
+          }
           False -> Ok(Nil)
         }
       })
@@ -194,9 +256,12 @@ fn managed_show(path: String) -> Bool {
   case simplifile.read_directory(path) {
     Error(_) -> False
     Ok(names) ->
-      list.any(names, fn(name) {
+      simplifile.is_symlink(path) == Ok(False)
+      && list.any(names, fn(name) {
         string.starts_with(name, ".ytdl-sub-")
         && string.ends_with(name, "-download-archive.json")
+        && simplifile.is_file(path <> "/" <> name) == Ok(True)
+        && simplifile.is_symlink(path <> "/" <> name) == Ok(False)
       })
   }
 }

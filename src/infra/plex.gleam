@@ -507,3 +507,15 @@ type UniqueOption {
 
 @external(erlang, "erlang", "unique_integer")
 fn unique_integer(options: List(UniqueOption)) -> Int
+
+@external(erlang, "plex_ffi", "active_files")
+pub fn active_files() -> Result(List(String), String)
+
+@external(erlang, "plex_ffi", "episode_files")
+pub fn episode_files() -> Result(List(#(String, List(String))), String)
+
+@external(erlang, "plex_ffi", "delete_episode")
+pub fn delete_unavailable_episode(
+  key: String,
+  verified_paths: List(String),
+) -> Result(Nil, String)

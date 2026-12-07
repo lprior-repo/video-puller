@@ -1480,7 +1480,15 @@ fn run_engine(
           )
       }
   }
-  subscription_progress.finish(data_root, phase, worker_key, outcome)
+  let progress = case outcome {
+    Ok(summary) ->
+      case summary.errors {
+        [error, ..] -> Error(error)
+        [] -> outcome
+      }
+    Error(_) -> outcome
+  }
+  subscription_progress.finish(data_root, phase, worker_key, progress)
   outcome
 }
 

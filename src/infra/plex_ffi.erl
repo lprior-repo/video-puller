@@ -2,7 +2,7 @@
 
 -include_lib("xmerl/include/xmerl.hrl").
 
--export([refresh_library/0, refresh_library_result/1, reserve_scan_gate_at/4, library_videos/0, library_videos_result/0, library_episode_fields_result/0, watched_videos_result/0, cleanup_protected_paths_result/0, managed_section_inventory_result/0, empty_section_trash_result/0, reserve_trash_gate_at/4, parse_managed_section/2, parse_section_paths/1, update_metadata/2, parse_videos/1, parse_watched_paths/1, parse_active_paths/1, parse_partial_watched_paths/1]).
+-export([active_sessions_json/0, active_files/0, episode_files/0, delete_episode/2, refresh_library/0, refresh_library_result/1, reserve_scan_gate_at/4, library_videos/0, library_videos_result/0, library_episode_fields_result/0, watched_videos_result/0, cleanup_protected_paths_result/0, managed_section_inventory_result/0, empty_section_trash_result/0, reserve_trash_gate_at/4, parse_managed_section/2, parse_section_paths/1, update_metadata/2, parse_videos/1, parse_watched_paths/1, parse_active_paths/1, parse_partial_watched_paths/1]).
 
 -define(DEFAULT_BASE_URL, "http://127.0.0.1:32400").
 -define(DEFAULT_SECTION_ID, "").
@@ -26,6 +26,82 @@ refresh_library_result(CooldownMs) ->
                     _ -> {error, <<"local Plex scan request failed">>}
                 end;
             {error, _} = Error -> Error
+        end
+    end, {error, <<"Plex credentials or library section unavailable">>}).
+
+active_sessions_json() ->
+    with_token_result(fun(Token) ->
+        _ = application:ensure_all_started(inets),
+        Url = base_url() ++ "/status/sessions",
+        Headers = [{"X-Plex-Token", Token}, {"Accept", "application/json"}],
+        case httpc:request(get, {Url, Headers}, [{timeout, 1500}, {autoredirect, false}], [{body_format, binary}]) of
+            {ok, {{_, 200, _}, _, Body}} -> {ok, Body};
+            _ -> {error, <<"Plex playback observation unavailable">>}
+        end
+    end, {error, <<"Plex credentials or library section unavailable">>}).
+
+active_files() ->
+    with_token_result(fun(Token) ->
+        case request(get, base_url() ++ "/status/sessions?X-Plex-Token=" ++ quote(Token)) of
+            {ok, Body} -> parse_protected_active_paths_result(Body);
+            _ -> {error, <<"Plex active sessions could not be checked">>}
+        end
+    end, {error, <<"Plex credentials or library section unavailable">>}).
+
+episode_files() ->
+    with_token_result(fun(Token) ->
+        Url = base_url() ++ "/library/sections/" ++ quote(section_id()) ++
+            "/all?type=4&X-Plex-Container-Start=0&X-Plex-Container-Size=100000&X-Plex-Token=" ++ quote(Token),
+        case request(get, Url) of
+            {ok, Body} -> parse_episode_items(Body, listing);
+            _ -> {error, <<"Plex episode inventory unavailable">>}
+        end
+    end, {error, <<"Plex credentials or library section unavailable">>}).
+
+parse_episode_items(Body, Mode) ->
+    try
+        {Xml, _} = xmerl_scan:string(binary_to_list(Body), [{quiet, true}, {encoding, "utf-8"}]),
+        #xmlElement{name = 'MediaContainer'} = Xml,
+        Videos = xmerl_xpath:string("//Video", Xml),
+        true = (Mode =:= detail) orelse complete_container(Xml, Videos),
+        {ok, [episode_paths(Item, Mode) || Item <- Videos]}
+    catch
+        _:_ -> {error, <<"Invalid Plex episode inventory">>}
+    end.
+
+episode_paths(#xmlElement{attributes = Attributes} = Item, Mode) ->
+    Attrs = attrs(Attributes),
+    Key = maps:get("ratingKey", Attrs),
+    true = Key =/= [] andalso lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Key),
+    "episode" = maps:get("type", Attrs),
+    true = (Mode =:= listing) orelse maps:get("librarySectionID", Attrs, "") =:= section_id(),
+    Paths = video_part_paths(Item),
+    true = is_list(Paths),
+    {unicode:characters_to_binary(Key), lists:usort([unicode:characters_to_binary(Path) || Path <- Paths])}.
+
+delete_episode(Key, ExpectedPaths) ->
+    with_token_result(fun(Token) ->
+        Url = base_url() ++ "/library/metadata/" ++ quote(binary_to_list(Key)) ++ "?X-Plex-Token=" ++ quote(Token),
+        case request(get, Url) of
+            {ok, Body} ->
+                case parse_episode_items(Body, detail) of
+                    {ok, [{Key, Paths}]} ->
+                        case Paths =:= lists:usort(ExpectedPaths) andalso
+                            lists:all(fun(Path) ->
+                                file:read_link_info(Path) =:= {error, enoent}
+                            end, Paths) of
+                            true ->
+                                case request(delete, Url) of
+                                    {ok, _} -> {ok, nil};
+                                    {error, {http_status, 404}} -> {ok, nil};
+                                    _ -> {error, <<"Plex could not remove an unavailable episode">>}
+                                end;
+                            false -> {error, <<"Plex episode files changed during reconciliation">>}
+                        end;
+                    _ -> {error, <<"Cannot verify Plex episode before removal">>}
+                end;
+            {error, {http_status, 404}} -> {ok, nil};
+            _ -> {error, <<"Plex episode unavailable for verification">>}
         end
     end, {error, <<"Plex credentials or library section unavailable">>}).
 
@@ -299,6 +375,7 @@ request(Method, Url) ->
         _ = application:ensure_all_started(inets),
         Request = case Method of
             get -> {Url, []};
+            delete -> {Url, []};
             put -> {Url, [], "application/x-www-form-urlencoded", ""}
         end,
         case httpc:request(Method, Request, [{timeout, 5000}, {connect_timeout, 3000}], [{body_format, binary}]) of

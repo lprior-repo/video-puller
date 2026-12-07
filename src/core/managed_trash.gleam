@@ -1,13 +1,16 @@
 /// Safely clear missing items from only the dedicated managed Plex section.
 /// Disabled by default; every filesystem and Plex precondition is fail-closed.
+import core/media_recovery
 import core/storage_guard
 import envoy
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set
 import gleam/string
 import infra/plex
 import simplifile
+import tooling/system
 
 const max_depth = 8
 
@@ -32,8 +35,27 @@ pub fn cleanup(library_dir: String) -> Result(Bool, String) {
         plex.managed_section_inventory_result(),
       )
       use current_paths <- result.try(media_files(library_dir, 0))
+      let active_root_paths =
+        list.filter(indexed_paths, fn(path) { within_root(path, library_dir) })
+      use targeted <- result.try(
+        case
+          inventory_is_safe(
+            library_dir,
+            section_type,
+            refreshing,
+            locations,
+            active_root_paths,
+            current_paths,
+          )
+        {
+          True ->
+            reconcile_archived(library_dir, active_root_paths, current_paths)
+          False -> Ok(False)
+        },
+      )
       case
-        inventory_is_safe(
+        !targeted
+        && inventory_is_safe(
           library_dir,
           section_type,
           refreshing,
@@ -42,7 +64,7 @@ pub fn cleanup(library_dir: String) -> Result(Bool, String) {
           current_paths,
         )
       {
-        False -> Ok(False)
+        False -> Ok(targeted)
         True -> {
           use missing <- result.try(missing_paths(
             library_dir,
@@ -60,6 +82,66 @@ pub fn cleanup(library_dir: String) -> Result(Bool, String) {
         }
       }
     }
+  }
+}
+
+/// The whole-section fallback stays fail-closed for old mount paths. A fully
+/// archived episode can still be removed on its own, with fresh path checks.
+fn reconcile_archived(
+  library_dir: String,
+  indexed: List(String),
+  current: List(String),
+) -> Result(Bool, String) {
+  use missing <- result.try(missing_paths(library_dir, indexed, current))
+  let root = parent_path(library_dir)
+  case missing {
+    [] -> Ok(False)
+    _ -> {
+      use watched <- result.try(media_recovery.archived_paths(root))
+      let eligible =
+        missing
+        |> list.filter(fn(path) {
+          set.contains(watched, path) || retired_copy(root, library_dir, path)
+        })
+        |> set.from_list
+      case set.size(eligible) {
+        0 -> Ok(False)
+        _ -> {
+          use active <- result.try(plex.active_files())
+          use episodes <- result.try(plex.episode_files())
+          let targets =
+            list.filter(episodes, fn(episode) {
+              episode.1 != []
+              && list.all(episode.1, fn(path) {
+                set.contains(eligible, path) && !list.contains(active, path)
+              })
+            })
+          use _ <- result.try(storage_guard.check_volume())
+          use _ <- result.try(
+            list.try_each(targets, fn(episode) {
+              plex.delete_unavailable_episode(episode.0, episode.1)
+            }),
+          )
+          Ok(targets != [])
+        }
+      }
+    }
+  }
+}
+
+fn retired_copy(root: String, library_dir: String, path: String) -> Bool {
+  let subpath = string.drop_start(path, string.length(library_dir) + 1)
+  case string.split(subpath, "/") {
+    [show, _, _] -> {
+      let retired_show = root <> "/retired-library/" <> show
+      let archive =
+        retired_show <> "/.ytdl-sub-" <> show <> "-download-archive.json"
+      simplifile.is_directory(library_dir <> "/" <> show) == Ok(False)
+      && system.canonical_path(retired_show) == Ok(retired_show)
+      && simplifile.is_file(archive) == Ok(True)
+      && simplifile.is_symlink(archive) == Ok(False)
+    }
+    _ -> False
   }
 }
 
