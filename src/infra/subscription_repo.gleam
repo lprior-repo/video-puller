@@ -195,41 +195,23 @@ pub fn remove_inactive_channels(
   }
 }
 
-/// Remove expired feed records even after a restart between file deletion and
-/// database cleanup. Explicit one-off subscriptions are excluded by labels.
-pub fn remove_expired_videos(
-  conn: Db,
-  channel_names: List(String),
-  cutoff: Int,
-) -> Result(Nil, DbError) {
-  remove_expired(conn, channel_names, cutoff, "")
-}
-
+/// Expire old pending entries. Downloaded rows are removed only when their
+/// media is missing, so saved episodes with an age exemption stay visible.
 pub fn remove_expired_pending_videos(
   conn: Db,
   channel_names: List(String),
   cutoff: Int,
-) -> Result(Nil, DbError) {
-  remove_expired(conn, channel_names, cutoff, " AND downloaded = 0")
-}
-
-fn remove_expired(
-  conn: Db,
-  channel_names: List(String),
-  cutoff: Int,
-  condition: String,
 ) -> Result(Nil, DbError) {
   case channel_names {
     [] -> Ok(Nil)
     _ ->
       db.exec_raw(
         conn,
-        "DELETE FROM seen_videos WHERE published_at < "
+        "DELETE FROM seen_videos WHERE downloaded = 0 AND published_at < "
           <> int.to_string(cutoff)
           <> " AND channel_name IN ("
           <> string.join(list.map(channel_names, escape_string), ", ")
-          <> ")"
-          <> condition,
+          <> ")",
       )
   }
 }

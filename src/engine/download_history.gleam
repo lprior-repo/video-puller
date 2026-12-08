@@ -251,6 +251,7 @@ fn read_mapping(
         let recoverable = case bounds {
           Some(window) ->
             subscription_window.includes(window, mapping.upload_date)
+            && !list.any(mapping.file_names, media_info.is_archived_short)
             && missing_media(directory, mapping.file_names)
           None -> False
         }

@@ -2139,7 +2139,6 @@ pub fn subscription_progress_summary(
         phase_progress("Recent uploads", "recent", progress),
         phase_progress("Backfill check", "backfill", progress),
         phase_progress("Complete upload window", "window", progress),
-        phase_progress("Shorts archive", "shorts", progress),
       ])
     }
   }

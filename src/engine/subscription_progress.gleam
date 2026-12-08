@@ -119,22 +119,6 @@ pub fn finish(
   })
 }
 
-pub fn deferred(
-  data_root: String,
-  phase: String,
-  key: String,
-  message: String,
-) -> Nil {
-  update(data_root, phase, key, fn(snapshot) {
-    Snapshot(
-      ..snapshot,
-      status: "deferred",
-      message: message,
-      updated_at: now(),
-    )
-  })
-}
-
 /// Close a phase after its runner returns, including when an outer pool
 /// deadline stopped workers before they could record their own outcomes.
 pub fn defer_phase(data_root: String, phase: String, reason: String) -> Nil {
@@ -205,7 +189,16 @@ pub fn read_snapshots(data_root: String) -> List(Snapshot) {
           Ok(content) ->
             case json.parse(content, snapshot_decoder()) {
               Error(_) -> Error(Nil)
-              Ok(snapshot) -> Ok(mark_stale(snapshot))
+              Ok(snapshot) ->
+                case
+                  list.contains(
+                    ["recent", "backfill", "window"],
+                    snapshot.phase,
+                  )
+                {
+                  True -> Ok(mark_stale(snapshot))
+                  False -> Error(Nil)
+                }
             }
         }
       })

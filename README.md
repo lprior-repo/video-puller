@@ -526,16 +526,9 @@ download history stays intact. Existing and retired media, unknown dates, and
 paths that cannot be verified safely remain deduplicated. Age retention and
 the configured free-space reserve still apply.
 
-Set `SUBSCRIPTION_SHORTS_ALL=true` to add a dedicated pass over each subscribed
-channel's Shorts tab. This pass downloads the full available Shorts history,
-shares the existing show's archive, and keeps those Shorts beyond the ordinary
-video age limit. Both passes share the configured poll budget and storage
-reserve. Plex also receives source episode titles, full descriptions and upload
-dates when those fields are supplied. Local artwork, files and caption tracks
-remain managed by the media preset.
-The Shorts pass lists IDs before requesting heavy metadata. It saves each
-bounded batch before proceeding, and reports any catalog entries left for
-another poll when the channel reaches its time limit.
+Subscription polls skip entries YouTube identifies by a Shorts URL. Plex
+receives source episode titles, descriptions and upload dates when supplied.
+The media preset manages local artwork, files and caption tracks.
 
 Set `PLEX_PLAYBACK_ACCOUNT_ID` to the numeric account ID of the Plex profile
 whose playback should count. Video Puller observes the configured YouTube
@@ -673,9 +666,9 @@ ${DATA_DIR}/library/
     ├── fanart.jpg                                # show background
     ├── .ytdl-sub-Fireship-download-archive.json  # engine's dedupe archive
     └── Season 2021/
-        ├── s2021.e032001 - ７ Linux Things You Say WRONG #Shorts.mp4
-        ├── s2021.e032001 - ７ Linux Things You Say WRONG #Shorts-thumb.jpg
-        └── s2021.e032001 - ７ Linux Things You Say WRONG #Shorts.info.json
+        ├── s2021.e032001 - Understanding Linux File Permissions.mp4
+        ├── s2021.e032001 - Understanding Linux File Permissions-thumb.jpg
+        └── s2021.e032001 - Understanding Linux File Permissions.info.json
 ```
 
 Ready-for-Plex checklist:
@@ -1023,7 +1016,5 @@ FileVault after restart, rerun readiness, and compare it with the pre-reboot
 result while the next scheduled poll begins.
 
 After a release with checkpoint support is installed, subsequent tested
-releases pause new subscription work between channels or Shorts batches and
-wait for in-flight work before activation. Checkpoint requests expire if the
-deployer disappears. The Shorts pass also yields before the next regular
-upload scan whenever that scan can be scheduled within the poll interval.
+releases pause new subscription work between channels and wait for in-flight
+work before activation. Checkpoint requests expire if the deployer disappears.

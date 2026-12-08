@@ -39,27 +39,15 @@ pub fn episode_title_override_uses_raw_video_title_test() {
   |> should.be_true()
 }
 
-pub fn restricted_filter_passes_missing_availability_metadata_test() {
-  let enabled = subscription_metadata.restricted_filter_block(True)
+pub fn subscriptions_skip_shorts_regardless_of_restricted_video_setting_test() {
+  let enabled = subscription_metadata.subscription_filter_block(True)
   enabled
   |> string.contains(
-    "availability !=? premium_only & availability !=? subscriber_only",
+    "original_url!*=?/shorts/ & availability !=? premium_only & availability !=? subscriber_only",
   )
   |> should.be_true()
-  let disabled = subscription_metadata.restricted_filter_block(False)
-  disabled |> should.equal("")
-}
-
-pub fn shorts_archive_markers_match_media_and_leave_plex_title_unchanged_test() {
-  subscription_metadata.shorts_overrides_block()
-  |> string.contains("[YouTube Short]")
-  |> should.be_true()
-  subscription_metadata.is_archived_short(
-    "/Season 2025/episode [YouTube Short].mp4",
+  subscription_metadata.subscription_filter_block(False)
+  |> should.equal(
+    "  match_filters:\n    filters:\n      - \"original_url!*=?/shorts/\"\n",
   )
-  |> should.be_true()
-  subscription_metadata.is_archived_short(
-    "/Season 2025/episode [YouTube Short].info.json",
-  )
-  |> should.be_false()
 }

@@ -107,6 +107,13 @@ fn refresh_cache(
   }
 }
 
+/// Identify completed media named by the retired Shorts downloader.
+pub fn is_archived_short(path: String) -> Bool {
+  list.any([".mp4", ".mkv", ".webm", ".mov"], fn(extension) {
+    string.ends_with(path, " [YouTube Short]" <> extension)
+  })
+}
+
 /// Extract the established yt-dlp info path from a media filename.
 pub fn info_json_path(media_path: String) -> String {
   case list_find_extension(media_path) {
