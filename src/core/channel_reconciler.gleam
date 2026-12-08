@@ -10,7 +10,6 @@ import core/watched_retention
 import domain/media_server
 import engine/channel_import
 import engine/download_history
-import engine/subscription_metadata
 import engine/subscription_window
 import engine/ytdl_sub
 import envoy
@@ -74,10 +73,7 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
         Ok(value) if value != "" ->
           log_watched(watched_retention.reconcile_observed(layout, now))
         _ ->
-          case
-            subscription_window.enabled(layout.download_days)
-            || subscription_metadata.archive_shorts()
-          {
+          case subscription_window.enabled(layout.download_days) {
             True -> Nil
             False -> clean_watched(layout)
           }
@@ -107,20 +103,11 @@ pub fn reconcile(db: Db, layout: ytdl_sub.Layout) -> Result(Nil, String) {
       use _ <- result.try(case pruned.cutoff_timestamp {
         None -> Ok(Nil)
         Some(cutoff) ->
-          case subscription_metadata.archive_shorts() {
-            True ->
-              subscription_repo.remove_expired_pending_videos(
-                db,
-                pruned.eligible_labels,
-                cutoff,
-              )
-            False ->
-              subscription_repo.remove_expired_videos(
-                db,
-                pruned.eligible_labels,
-                cutoff,
-              )
-          }
+          subscription_repo.remove_expired_pending_videos(
+            db,
+            pruned.eligible_labels,
+            cutoff,
+          )
           |> result.map_error(fn(_) { "cannot remove expired video records" })
       })
       case pruned.deleted_ids {

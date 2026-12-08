@@ -2,7 +2,7 @@
 /// ytdl-sub archives so future polls do not fetch removed videos again.
 import core/episode_sidecars
 import engine/download_history
-import engine/subscription_metadata
+import engine/media_info
 import engine/subscription_window
 import engine/ytdl_sub
 import gleam/list
@@ -198,10 +198,8 @@ fn is_older_episode(
   let video = ytdl_sub.to_discovered_video(library_dir, path)
   case
     list.contains(pinned_ids, video.video_id)
-    || {
-      subscription_metadata.archive_shorts()
-      && subscription_metadata.is_archived_short(path)
-    },
+    // Preserve the age exemption for files created by earlier releases.
+    || media_info.is_archived_short(path),
     video.published_at
   {
     True, _ -> False

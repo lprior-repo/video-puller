@@ -72,6 +72,12 @@ pub fn poll_start_replaces_old_rows_and_second_pass_keeps_recent_test() {
     1,
   )
 
+  subscription_progress.prepare_phase(
+    root,
+    "shorts",
+    [#("channel-a", "Fireship")],
+    1,
+  )
   let snapshots = subscription_progress.read_snapshots(root)
   list.length(snapshots) |> should.equal(2)
   list.any(snapshots, fn(row) { row.phase == "recent" }) |> should.be_true()

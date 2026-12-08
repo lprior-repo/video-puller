@@ -3,11 +3,7 @@
 /// Keep these as preset fragments so the subscription generator can append
 /// them after the preset's defaults without replacing its artwork, chapters,
 /// thumbnails, or embedded video tags.
-import envoy
 import gleam/int
-import gleam/list
-import gleam/result
-import gleam/string
 
 /// Build a recent-upload date window. A zero or negative value leaves the
 /// preset unrestricted, which is how the full-history backfill is configured.
@@ -40,41 +36,17 @@ pub fn overrides_block() -> String {
   "    episode_title: \"{title}\"\n"
 }
 
-/// Exclude subscriber and premium-only videos before download attempts.
-///
-/// The optional comparison marker lets entries without availability metadata
-/// pass, preserving public and unlisted videos. Keep this in the match_filters
-/// plugin so it composes with the preset date-range plugin.
-pub fn restricted_filter_block(skip_restricted: Bool) -> String {
-  case skip_restricted {
+/// Skip entries whose source identifies them as Shorts without using a
+/// duration cutoff. When configured, exclude restricted uploads as well.
+pub fn subscription_filter_block(skip_restricted: Bool) -> String {
+  let availability = case skip_restricted {
     True ->
-      "  match_filters:\n"
-      <> "    filters:\n"
-      <> "      - \"availability !=? premium_only & availability !=? subscriber_only\"\n"
+      " & availability !=? premium_only & availability !=? subscriber_only"
     False -> ""
   }
-}
-
-pub fn archive_shorts() -> Bool {
-  envoy.get("SUBSCRIPTION_SHORTS_ALL")
-  |> result.unwrap("")
-  |> string.trim
-  |> string.lowercase
-  |> fn(value) { list.contains(["true", "1", "yes", "on"], value) }
-}
-
-// A dedicated Shorts tab is authoritative. Mark its files without changing
-// their Plex episode title or the shared channel archive.
-const short_marker = " [YouTube Short]"
-
-pub fn shorts_overrides_block() -> String {
-  "    episode_file_name: \"s{season_number_padded}.e{episode_number_padded} - {file_title}"
-  <> short_marker
+  "  match_filters:\n"
+  <> "    filters:\n"
+  <> "      - \"original_url!*=?/shorts/"
+  <> availability
   <> "\"\n"
-}
-
-pub fn is_archived_short(path: String) -> Bool {
-  list.any([".mp4", ".mkv", ".webm", ".mov"], fn(extension) {
-    string.ends_with(path, short_marker <> extension)
-  })
 }

@@ -66,32 +66,36 @@ fn test_video(
   )
 }
 
-pub fn expiration_cleans_old_rows_preserving_boundary_unknown_and_pinned_test() {
+pub fn expiration_cleans_pending_rows_preserving_saved_boundary_unknown_and_pinned_test() {
   let conn = setup_test_db("expiration")
   let fixtures = [
-    #("old", "Keep", Some(100)),
-    #("boundary", "Keep", Some(200)),
-    #("unknown", "Keep", None),
-    #("pinned", "Pinned", Some(100)),
+    #("old", "Keep", Some(100), False),
+    #("saved", "Keep", Some(100), True),
+    #("boundary", "Keep", Some(200), False),
+    #("unknown", "Keep", None, False),
+    #("pinned", "Pinned", Some(100), False),
   ]
   list.each(fixtures, fn(fixture) {
-    let #(id, channel, date) = fixture
+    let #(id, channel, date, downloaded) = fixture
     let video =
       subscription_types.DiscoveredVideo(
         ..test_video(id, id, None),
         channel_name: Some(channel),
         published_at: date,
       )
-    subscription_repo.mark_seen(conn, video, True, None, None, 1)
+    subscription_repo.mark_seen(conn, video, downloaded, None, None, 1)
     |> should.be_ok()
   })
-  subscription_repo.remove_expired_videos(conn, ["Keep"], 200) |> should.be_ok()
+  subscription_repo.remove_expired_pending_videos(conn, ["Keep"], 200)
+  |> should.be_ok()
   subscription_repo.get_seen_video(conn, "old") |> should.equal(Ok(None))
-  list.each(["boundary", "unknown", "pinned"], fn(id) {
+  list.each(["saved", "boundary", "unknown", "pinned"], fn(id) {
     subscription_repo.is_seen(conn, id) |> should.equal(Ok(True))
   })
-  subscription_repo.remove_expired_videos(conn, ["Keep"], 200) |> should.be_ok()
-  subscription_repo.remove_expired_videos(conn, [], 200) |> should.be_ok()
+  subscription_repo.remove_expired_pending_videos(conn, ["Keep"], 200)
+  |> should.be_ok()
+  subscription_repo.remove_expired_pending_videos(conn, [], 200)
+  |> should.be_ok()
   cleanup_test_db(conn, "expiration")
 }
 

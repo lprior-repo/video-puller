@@ -126,6 +126,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
   let legacy = "legacy00001"
   let known_only = "ledger00001"
   let played = "played00001"
+  let archived_short = "shorts00001"
   let cut = 1_767_225_600
   let bounds = #(cut, cut + 30 * 86_400)
   let file = fn(name) { "Season 2026/" <> name <> ".mp4" }
@@ -135,6 +136,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
     episode_mapping(present, date, file("present")),
     episode_mapping(recoverable, date, file("missing")),
     episode_mapping(played, date, file("fully watched and removed")),
+    episode_mapping(archived_short, date, file("Removed clip [YouTube Short]")),
     episode_mapping(old, "2025-12-31", file("old")),
     episode_mapping(future, "2026-02-01", file("future")),
     episode_mapping(duplicate, date, file("missing duplicate")),
@@ -180,6 +182,7 @@ pub fn window_snapshot_retries_only_verified_missing_recent_media_test() {
       legacy,
       known_only,
       played,
+      archived_short,
     ],
     fn(id) {
       string.contains(written, "youtube " <> id <> "\n") |> should.be_true

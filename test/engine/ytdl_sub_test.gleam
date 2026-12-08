@@ -517,6 +517,10 @@ pub fn canonical_channel_url_keeps_content_query_test() {
   |> should.equal("https://www.youtube.com/watch?v=jNQXAC9IVRw")
   ytdl_sub.youtube_video_id("https://www.youtube.com/shorts/jNQXAC9IVRw")
   |> should.equal(Some("jNQXAC9IVRw"))
+  ytdl_sub.canonical_channel_url(
+    "https://m.youtube.com/shorts/jNQXAC9IVRw/?feature=share#link",
+  )
+  |> should.equal("https://www.youtube.com/shorts/jNQXAC9IVRw")
 
   ytdl_sub.canonical_channel_url("https://www.youtube.com/playlist?list=PL123")
   |> should.equal("https://www.youtube.com/playlist?list=PL123")
@@ -708,6 +712,10 @@ pub fn write_subscriptions_writes_recent_pass_file_test() {
 
   // The backfill list carries no recent window: it walks the full history
   backfill |> string.contains("playlist_end") |> should.be_false()
+  backfill |> string.contains("original_url!*=?/shorts/") |> should.be_true()
+  recent |> string.contains("original_url!*=?/shorts/") |> should.be_true()
+  simplifile.is_file(root <> "/ytdl-sub/subscriptions-shorts.yaml.jobs")
+  |> should.equal(Ok(False))
   backfill
   |> string.contains("\"Fireship\": \"https://www.youtube.com/@Fireship\"")
   |> should.be_true()
@@ -732,13 +740,13 @@ pub fn write_subscriptions_writes_recent_pass_file_test() {
 /// reported by both passes is counted once
 pub fn merge_summaries_keeps_partial_downloads_test() {
   ytdl_sub.merge_summaries(
-    Ok(ytdl_sub.PullSummary(1, ["/library/A.mp4"], ["shorts failed"])),
+    Ok(ytdl_sub.PullSummary(1, ["/library/A.mp4"], ["recent uploads failed"])),
     Ok(ytdl_sub.PullSummary(2, ["/library/A.mp4", "/library/B.mp4"], [])),
   )
   |> should.equal(
     Ok(
       ytdl_sub.PullSummary(2, ["/library/A.mp4", "/library/B.mp4"], [
-        "shorts failed",
+        "recent uploads failed",
       ]),
     ),
   )

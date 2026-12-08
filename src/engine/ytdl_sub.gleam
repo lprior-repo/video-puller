@@ -8,7 +8,6 @@ import domain/subscription_types.{type DiscoveredVideo, DiscoveredVideo}
 import engine/download_history
 import engine/media_info
 import engine/shell
-import engine/shorts_catalog
 import engine/subscription_metadata
 import engine/subscription_pool
 import engine/subscription_progress
@@ -27,7 +26,6 @@ import gleam/result
 import gleam/string
 import infra/platform
 import simplifile
-import tooling/system
 
 /// A configured YouTube channel.
 pub type Channel {
@@ -249,12 +247,15 @@ pub fn parse_channel_line(line: String) -> Option(Channel) {
 /// them into a different URL.
 pub fn canonical_channel_url(url: String) -> String {
   let #(without_fragment, _) = split_once(url, "#")
-  let no_trailing_slash = case string.ends_with(without_fragment, "/") {
-    True -> string.drop_end(without_fragment, 1)
-    False -> without_fragment
-  }
-  case youtube_video_id(no_trailing_slash) {
-    Some(id) -> "https://www.youtube.com/watch?v=" <> id
+  case youtube_video_id(without_fragment) {
+    Some(id) -> {
+      // Keep the source type visible to the downloader's metadata filter.
+      let #(base, _) = split_once(without_fragment, "?")
+      case string.split(base, "/") {
+        [_, "", _, "shorts", _, ..] -> "https://www.youtube.com/shorts/" <> id
+        _ -> "https://www.youtube.com/watch?v=" <> id
+      }
+    }
     None -> canonical_non_video_url(without_fragment)
   }
 }
@@ -280,7 +281,12 @@ fn canonical_non_video_url(without_fragment: String) -> String {
 pub fn youtube_video_id(url: String) -> Option(String) {
   let #(without_fragment, _) = split_once(url, "#")
   let #(base, query) = split_once(without_fragment, "?")
-  let parts = string.split(base, "/")
+  let parts =
+    case string.ends_with(base, "/") {
+      True -> string.drop_end(base, 1)
+      False -> base
+    }
+    |> string.split("/")
   case parts {
     [_, "", "youtu.be", id] -> nonempty_id(id)
     [_, "", host, "watch"] ->
@@ -600,15 +606,6 @@ fn write_subscription_files(
   |> result.map_error(fn(err) { "cannot save poll cursor: " <> file_error(err) })
 }
 
-/// Manifest for the independent Shorts pass over the same subscribed channels.
-pub fn shorts_subscriptions_file(layout: Layout) -> String {
-  layout.root <> "/ytdl-sub/subscriptions-shorts.yaml"
-}
-
-pub fn has_shorts_tab(channel: Channel) -> Bool {
-  is_channel_url(channel.url)
-}
-
 /// Prepare independent working directories while preserving shared channel archives.
 fn write_parallel_files(
   layout: Layout,
@@ -655,18 +652,9 @@ fn write_parallel_files(
           #("playlist_end", int.to_string(recent_videos)),
         ]),
       ))
-      use shorts <- result.try(write_shorts_job(
-        child,
-        channel,
-        directory,
-        snapshot,
-        serial,
-        archive_option,
-      ))
       Ok(#(
         job_manifest_line(child.config_file, full, snapshot, serial),
         job_manifest_line(child.config_file, recent, snapshot, serial),
-        shorts,
       ))
     }),
   )
@@ -677,58 +665,11 @@ fn write_parallel_files(
     )
     |> result.map_error(fn(_) { "Cannot write full-pass channel jobs" }),
   )
-  use _ <- result.try(
-    simplifile.write(
-      layout.recent_subscriptions_file <> ".jobs",
-      string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
-    )
-    |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" }),
-  )
-  let shorts =
-    list.filter_map(manifests, fn(row) { option.to_result(row.2, Nil) })
   simplifile.write(
-    shorts_subscriptions_file(layout) <> ".jobs",
-    string.join(shorts, "\n"),
+    layout.recent_subscriptions_file <> ".jobs",
+    string.join(list.map(manifests, fn(row) { row.1 }), "\n"),
   )
-  |> result.map_error(fn(_) { "Cannot write Shorts channel jobs" })
-}
-
-fn write_shorts_job(
-  layout: Layout,
-  channel: Channel,
-  directory: String,
-  snapshot: String,
-  serial: Bool,
-  archive_option: List(#(String, String)),
-) -> Result(Option(String), String) {
-  case subscription_metadata.archive_shorts() && has_shorts_tab(channel) {
-    False -> Ok(None)
-    True -> {
-      let path = directory <> "/subscriptions-shorts.yaml"
-      let label = option.unwrap(channel.label, subscription_label(channel.url))
-      let source = Channel(Some(label), channel.url <> "/shorts")
-      use target <- result.try(media_server.from_env())
-      let options =
-        list.append(archive_option, [#("break_on_existing", "False")])
-      let config =
-        render_subscriptions(
-          Layout(..layout, download_days: 0),
-          [source],
-          options,
-          target,
-          subscription_metadata.shorts_overrides_block(),
-        )
-      use _ <- result.try(
-        simplifile.write(path, config)
-        |> result.map_error(fn(_) { "Cannot write Shorts subscription" }),
-      )
-      use _ <- result.try(
-        simplifile.write(path <> ".url", source.url)
-        |> result.replace_error("Cannot write Shorts catalog source"),
-      )
-      Ok(Some(job_manifest_line(layout.config_file, path, snapshot, serial)))
-    }
-  }
+  |> result.map_error(fn(_) { "Cannot write recent-pass channel jobs" })
 }
 
 fn job_manifest_line(
@@ -814,16 +755,6 @@ pub fn subscriptions_content(
   ytdl_options: List(#(String, String)),
   target: media_server.Target,
 ) -> String {
-  render_subscriptions(layout, channels, ytdl_options, target, "")
-}
-
-fn render_subscriptions(
-  layout: Layout,
-  channels: List(Channel),
-  ytdl_options: List(#(String, String)),
-  target: media_server.Target,
-  extra_overrides: String,
-) -> String {
   "__preset__:\n"
   <> "  overrides:\n"
   <> "    tv_show_directory: \""
@@ -834,9 +765,8 @@ fn render_subscriptions(
   // throttle protection's request pacing stays enabled.
   <> "    enable_resolution_assert: False\n"
   <> subscription_metadata.overrides_block()
-  <> extra_overrides
   <> subscription_metadata.preset_block(layout.download_days)
-  <> subscription_metadata.restricted_filter_block(
+  <> subscription_metadata.subscription_filter_block(
     subscription_settings.load().skip_restricted,
   )
   <> ytdl_options_block(list.append(
@@ -1278,41 +1208,22 @@ pub fn run_pull_with_progress(
               fn() { !update_checkpoint.active(layout.root) },
             )
           let paused = update_checkpoint.active(layout.root)
-          let yielded =
-            phase == "shorts"
-            && list.contains(
-              outcomes,
-              Error("parallel subscription deadline exceeded"),
-            )
-          case paused, yielded {
-            True, _ ->
+          case paused {
+            True ->
               subscription_progress.defer_phase(
                 layout.root,
                 phase,
                 "Paused for an app update",
               )
-            _, True ->
-              subscription_progress.defer_phase(
-                layout.root,
-                phase,
-                "Paused for the next regular upload scan",
-              )
-            False, False ->
+            False ->
               subscription_progress.close_phase(
                 layout.root,
                 phase,
                 "Worker stopped before completion (subscription deadline or worker exit)",
               )
           }
-          let completed =
-            list.filter(outcomes, fn(outcome) {
-              !{
-                yielded
-                && outcome == Error("parallel subscription deadline exceeded")
-              }
-            })
-          case completed {
-            [] if paused || yielded -> Ok(PullSummary(0, [], []))
+          case outcomes {
+            [] if paused -> Ok(PullSummary(0, [], []))
             [] -> Error("No parallel subscription jobs prepared")
             [first, ..rest] -> list.fold(rest, first, merge_summaries)
           }
@@ -1427,156 +1338,26 @@ fn run_single(
         snapshot_path,
         subscription_window.current_bounds(layout.download_days),
       )
-    _, "shorts" ->
-      download_history.write_window_snapshot(data_root, snapshot_path, #(
-        0,
-        subscription_window.current_bounds(0).1,
-      ))
     _, _ -> download_history.write_snapshot(data_root, snapshot_path)
   }
   let budget = int.min(timeout_ms, channel_timeout_ms())
   let outcome = {
     use _ <- result.try(archive_ready)
-    case phase {
-      "shorts" ->
-        run_shorts_channel(
-          layout,
-          worker_key,
-          config_file,
-          subscriptions_file,
-          snapshot_path,
-          budget,
-        )
-      _ ->
-        run_engine(
-          data_root,
-          phase,
-          worker_key,
-          config_file,
-          subscriptions_file,
-          budget,
-        )
-        |> result.map(fn(summary) { #(summary, 0) })
-    }
+    run_engine(
+      data_root,
+      phase,
+      worker_key,
+      config_file,
+      subscriptions_file,
+      budget,
+    )
   }
-  case outcome {
-    Ok(#(summary, remaining)) if remaining > 0 && summary.errors == [] ->
-      subscription_progress.deferred(
-        data_root,
-        phase,
-        worker_key,
-        int.to_string(remaining)
-          <> " Shorts remain after this channel's time budget",
-      )
-    Ok(#(summary, _)) -> {
-      let terminal = case summary.errors {
-        [error, ..] -> Error(error)
-        [] -> Ok(summary)
-      }
-      subscription_progress.finish(data_root, phase, worker_key, terminal)
-    }
-    Error(error) ->
-      subscription_progress.finish(data_root, phase, worker_key, Error(error))
+  let terminal = case outcome {
+    Ok(PullSummary(errors: [error, ..], ..)) -> Error(error)
+    _ -> outcome
   }
-  result.map(outcome, fn(row) { row.0 })
-}
-
-fn run_shorts_channel(
-  layout: Layout,
-  worker_key: String,
-  config: String,
-  subscriptions: String,
-  snapshot: String,
-  budget: Int,
-) -> Result(#(PullSummary, Int), String) {
-  let deadline = system.monotonic_ms() + budget
-  use url <- result.try(
-    simplifile.read(subscriptions <> ".url")
-    |> result.replace_error("Missing Shorts catalog source"),
-  )
-  use catalog <- result.try(shorts_catalog.fetch(
-    string.trim(url),
-    subscription_settings.load().skip_restricted,
-    int.min(budget, 120_000),
-  ))
-  use pending <- result.try(shorts_catalog.missing(catalog, snapshot))
-  run_shorts_batches(
-    layout,
-    worker_key,
-    config,
-    subscriptions,
-    snapshot,
-    deadline,
-    pending,
-    PullSummary(0, [], []),
-  )
-}
-
-fn run_shorts_batches(
-  layout: Layout,
-  worker_key: String,
-  config: String,
-  subscriptions: String,
-  snapshot: String,
-  deadline: Int,
-  pending: List(shorts_catalog.Entry),
-  collected: PullSummary,
-) -> Result(#(PullSummary, Int), String) {
-  let remaining = deadline - system.monotonic_ms()
-  let count = list.length(pending)
-  case
-    count == 0 || remaining < 120_000 || update_checkpoint.active(layout.root)
-  {
-    True -> Ok(#(collected, count))
-    False -> {
-      use batch <- result.try(shorts_catalog.write_batch(
-        subscriptions,
-        pending,
-        12,
-      ))
-      let result_of_batch =
-        run_engine(layout.root, "shorts", worker_key, config, batch, remaining)
-      let _ = simplifile.delete(batch)
-      use summary <- result.try(merge_summaries(Ok(collected), result_of_batch))
-      case summary.errors {
-        [_, ..] -> Ok(#(summary, count))
-        [] -> {
-          use _ <- result.try(
-            download_history.write_window_snapshot(layout.root, snapshot, #(
-              0,
-              subscription_window.current_bounds(0).1,
-            )),
-          )
-          use still_missing <- result.try(shorts_catalog.missing(
-            pending,
-            snapshot,
-          ))
-          case list.length(still_missing) >= count {
-            True ->
-              Ok(#(
-                PullSummary(..summary, errors: [
-                  "Shorts batch made no progress on the "
-                  <> int.to_string(count)
-                  <> " remaining catalog entries",
-                ]),
-                count,
-              ))
-            False ->
-              run_shorts_batches(
-                layout,
-                worker_key,
-                config,
-                subscriptions,
-                snapshot,
-                deadline,
-                still_missing,
-                summary,
-              )
-          }
-        }
-      }
-    }
-  }
+  subscription_progress.finish(data_root, phase, worker_key, terminal)
+  outcome
 }
 
 fn run_engine(
@@ -1613,15 +1394,8 @@ fn run_engine(
         |> list.drop(1)
         |> list.reverse
         |> string.join("/")
-      let log = case phase {
-        "shorts" -> "/download-shorts.log"
-        _ -> "/download.log"
-      }
-      let _ = simplifile.write(directory <> log, output.stdout)
-      case phase == "shorts" && is_missing_shorts_tab(output.stdout) {
-        True -> Ok(PullSummary(0, [], []))
-        False -> interpret_run_result(output.exit_code, output.stdout)
-      }
+      let _ = simplifile.write(directory <> "/download.log", output.stdout)
+      interpret_run_result(output.exit_code, output.stdout)
     }
     Error(shell.ExecutionError(message)) ->
       Error("execution error: " <> message)
@@ -1648,27 +1422,14 @@ fn run_engine(
   outcome
 }
 
-fn is_missing_shorts_tab(output: String) -> Bool {
-  let errors = parse_pull_output(output).errors
-  errors != []
-  && list.all(errors, fn(line) {
-    string.contains(line, "This channel does not have a shorts tab")
-  })
-}
-
 fn phase_name(layout: Layout, subscriptions_file: String) -> String {
-  case subscriptions_file {
-    path if path == layout.recent_subscriptions_file -> "recent"
-    path -> {
-      case
-        path == shorts_subscriptions_file(layout),
-        subscription_window.enabled(layout.download_days)
-      {
-        True, _ -> "shorts"
-        False, True -> "window"
-        False, False -> "backfill"
-      }
-    }
+  case
+    subscriptions_file == layout.recent_subscriptions_file,
+    subscription_window.enabled(layout.download_days)
+  {
+    True, _ -> "recent"
+    False, True -> "window"
+    False, False -> "backfill"
   }
 }
 
